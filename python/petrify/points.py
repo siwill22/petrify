@@ -145,7 +145,8 @@ def _partition_plate_ids(features, model, polygons_source):
 
 def points_from_dataframe(gdf, model, lon_field="Longitude", lat_field="Latitude",
                           age_field="Age", fields=(), polygons="static",
-                          partition_lon_field=None, partition_lat_field=None):
+                          partition_lon_field=None, partition_lat_field=None,
+                          plate_id_field=None):
     """Build pygplates point features with plate IDs assigned by partitioning.
 
     The datasets this is aimed at -- ore deposit compilations, sample sites -- carry
@@ -162,8 +163,9 @@ def points_from_dataframe(gdf, model, lon_field="Longitude", lat_field="Latitude
     digitized in present-day space and rotated backward, so it is always crust that
     survives to today, but that same construction means the polygon (and the plate id it
     hands out) has no meaning before its own begin age. Reconstructing a point older than
-    that silently does not fail: `pygplates` holds the oldest defined rotation pole fixed
-    rather than erroring, so an over-old point just stops moving instead of reporting
+    that silently does not fail: `pygplates` still returns a rotation (the plate's own,
+    while its rotation sequence lasts; the identity beyond it -- see `_rotation_block`),
+    so an over-old point is drawn somewhere plausible-looking instead of reporting
     anything wrong. This is a mechanism, not a policy, the same "export carries WHERE, the
     renderer decides WHEN" split as `age` above -- whether to exclude such a point, flag
     it, or ignore the field entirely is left to the caller. `None` (not a numeric age)
@@ -186,6 +188,29 @@ def points_from_dataframe(gdf, model, lon_field="Longitude", lat_field="Latitude
     transport with a split -- two independent feature lists close that off rather than
     relying on every future caller to remember the trap. This module stays ignorant of
     what a "site" or a "pole" is; the names are deliberately generic (see ADR-0001).
+
+    `plate_id_field` trusts an existing plate-id column instead of the partitioned
+    result, for rows where it is not null (NaN). Some compilations (LIPs, ore
+    deposits with expert QA) ship a plate id that reflects real domain knowledge
+    point-in-polygon testing cannot recover -- especially for oceanic crust a
+    model's static polygons may not cover at all, which is exactly when partitioning
+    silently falls back to plate 0 (pinned, never moves). Partitioning still runs
+    for every row regardless, both to fill in rows this column leaves null and
+    because it is what sets the drawn feature's own `reconstruction_plate_id` (see
+    above) -- this only overrides the RECORD read back from it, same as the
+    `partition_lon_field`/`partition_lat_field` split. An overridden row's
+    `plate_begin_age` is left `None` (always valid) rather than keeping whatever
+    partitioning happened to find, since that age describes a different polygon's
+    own begin age, not the supplied plate's.
+
+    An explicit `0` is a real override, not "no override" -- a caller who wants a
+    point held at its literal, present-day position at every time (a fixed marker
+    in the mantle/absolute frame, say) asks for the anchor plate the same way any
+    other override is asked for. That is a different claim than partitioning
+    falling through to plate 0 on its own, which means "not assigned, don't trust
+    this outside the present" -- so an override, even to 0, also sets
+    `plate_forced=True` on the record, the signal a renderer's own plate-0
+    suspicion (age-gating it to the present only) needs to stand down for.
     """
     features = []
     meta = []
@@ -251,6 +276,24 @@ def points_from_dataframe(gdf, model, lon_field="Longitude", lat_field="Latitude
         record["plate_begin_age"] = plate_begin_age
         ordered[index] = (feature, record)
 
+    if plate_id_field is not None:
+        for index, (_, row) in enumerate(gdf.iterrows()):
+            given = row.get(plate_id_field)
+            if given is None or (isinstance(given, float) and math.isnan(given)):
+                continue
+            given = int(given)
+            feature, record = ordered[index]
+            was_unassigned = record["plate_id"] == 0
+            record = dict(record)
+            record["plate_id"] = given
+            record["plate_begin_age"] = None
+            record["plate_forced"] = True
+            ordered[index] = (feature, record)
+            if was_unassigned and given != 0:
+                unassigned -= 1
+            elif not was_unassigned and given == 0:
+                unassigned += 1
+
     return ordered, unassigned
 
 
@@ -309,8 +352,16 @@ def _rotation_block(model, plate_ids, times, anchor_plate):
 
     One entry per plate rather than per point: the whole reason this transport wins on
     large datasets is that a thousand deposits on one craton share one rotation.
+
+    Past the oldest time a plate's rotation sequence covers, `get_rotation` returns
+    the IDENTITY, not the oldest pole -- a point shown there snaps back to its
+    present-day position (Torsvik & Cocks 2017's Pacific plate 901 ends at 150 Ma:
+    Shatsky Rise jumped ~60 deg mid-eruption at 151 Ma). So a trailing run of
+    identities after real rotations is filled with the plate's oldest defined
+    rotation: held where the model last put it. Needs ascending `times`.
     """
     rotation_model = model.rotation_model
+    ascending = all(a < b for a, b in zip(times, list(times)[1:]))
     block = {}
     for plate_id in sorted(plate_ids):
         series = []
@@ -318,6 +369,11 @@ def _rotation_block(model, plate_ids, times, anchor_plate):
             rotation = rotation_model.get_rotation(
                 float(time), int(plate_id), anchor_plate_id=anchor_plate)
             series.append(finite_rotation_to_pole_angle(rotation))
+        if ascending and int(plate_id) != int(anchor_plate):
+            defined = [i for i, r in enumerate(series) if r[2] != 0.0]
+            if defined and defined[-1] < len(series) - 1:
+                last = defined[-1]
+                series[last + 1:] = [series[last]] * (len(series) - last - 1)
         block[str(plate_id)] = series
     return block
 

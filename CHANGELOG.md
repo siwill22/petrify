@@ -143,6 +143,330 @@ GeodeViewers' Drag Plates). Nothing existing changes behaviour.
   family but sits only ~4 L\* above land and well down in chroma, found by a
   numeric search over the same CIEDE2000-under-CVD metric the gate uses.
 
+**A live, in-browser reconstruction-model toggle** -- the LLSVP viewer's next
+ask, once kimberlites and an alternative LIP catalogue (gprm's same-day
+addition of `Rocks.Kimberlites('Tappe2018')` and `Seafloor.
+LargeIgneousProvinces('Johansson_centroids')`) needed a plate-id scheme
+neither of the view's models natively assigns. First time the Python-first
+`geode`/petrify stack has exported more than one reconstruction model for
+one view; the older, non-Python-first `viewer/src/reconstructionGroup/`
+already does this for both polygons and points and is the pattern mirrored
+here (not copied -- a different rendering stack: persistent classes there,
+`explorer.js`'s closure-based `mountExplorer()` here).
+
+- **`View`/`geode.globe()` accept `reconstruction=` as a list**, not just a
+  string. `self.reconstruction` stays the first/primary model, so every
+  existing single-model call site (`Builder.model`, `MODEL_CREDITS`,
+  `recipe["credit"]`, `script.py`) needed zero changes. New
+  `anchor_plates=`/`partition_polygons=` are `{model_name: value}`
+  overrides; `anchor_plate=` is the single-model shorthand.
+- **`anchor_plate=`/`anchor_plates=` finally exposed above `Builder`**:
+  `petrify.export`'s `export_polygons`/`export_points`/`build_points` have
+  always accepted `anchor_plate`, but nothing above `Builder` ever set it to
+  anything but the implicit default 0. `Builder._base()` now includes
+  `anchor_plate` in its cache key too, so a re-export cannot silently reuse a
+  differently-anchored cache entry. **Correction (2026-09-24, same day)**:
+  the LLSVP viewer initially set Torsvik & Cocks (2017) to anchor **1**,
+  reading `reconstructionGroupConfig.ts`'s `anchorPlates: { torsvikcocks2017:
+  1 }` as a general fact about this model. It is not — that config is a
+  display-time correction specific to the Paleomagnetic Poles/GAPWaP viewer
+  (which exports at anchor 0 and applies the anchor as a live client-side
+  reference rotation, purely so a VGP path reads relative to the plate that
+  carried it), not a claim that anchor 1 is this model's "true" frame. Anchor
+  0 vs 1 do give measurably different rotations at 180 Ma (~28% of rendered
+  pixels differ) — that part was correct — but the choice of *which* anchor
+  is still per-viewer, not a global convention; this stack's own
+  `anchor_plate=` default (0) is what most consumers should keep using unless
+  they have a viewer-specific reason, checked the same way this one now
+  documents, not to copy.
+- **Points' rotation tables hold a plate's oldest rotation past the end of its
+  sequence.** Measured: `get_rotation` returns the identity beyond a plate's last
+  pole (not the oldest pole, as two comments here claimed -- corrected), so a
+  point shown there snapped back to its present-day position. Torsvik & Cocks
+  (2017)'s Pacific plate 901 ends at 150 Ma; Shatsky Rise's eruption star jumped
+  ~60 deg at 151 Ma. `_rotation_block` now repeats the oldest defined rotation
+  over a trailing run of identities. Points only (continents unchanged). The
+  geode points cache key carries a `rotations` rule tag, so this re-exports
+  rather than reusing stale tables.
+- **Legend: an ungrouped points layer is one row, not a heading + button.**
+  A `.points()` layer without `group=` used to get a heading, an "all"/"none"
+  button, and (after the first fix) one row repeating the heading -- the button
+  duplicated the row. Now it is a single row (swatch, name, live count) that
+  toggles `layer.visible` and fades when off. Grouped layers keep their heading
+  and all/none shortcut. Swatches now draw the layer's own `symbol` via the
+  map's `symbolPath` (now exported from `points.js`), not always a circle;
+  `style_js` layers keep the circle since their symbol can vary per point.
+- **`lon=`/`lat=` accept `{model: column}` dicts** on a multi-model view, for
+  positions that are themselves model-dependent (e.g. an eruption-age
+  paleoposition held fixed in the mantle frame).
+- **`export_points()` gains `polygons=` ('static' default, or 'continents'),
+  finally threaded through to `points_from_dataframe()`, which has accepted
+  it all along.** Required for Müller et al. (2022): confirmed directly
+  against gprm's `fetch_Muller2022` source -- it populates continent
+  polygons but never calls `add_static_polygons`, so partitioning against
+  the default has nothing to test points against for that model.
+- **`plate_id=` may be `{model_name: column}`, not just a column name.** A
+  compilation's plate ids are usually native to the one model they were
+  built/QA'd against (Torsvik & Cocks 2016's `CEED6` LIPs to Torsvik & Cocks
+  2017, say) -- applying them under a DIFFERENT model's rotation file is
+  wrong, not just imprecise, since it feeds one model's plate numbering to
+  another model's Euler poles. Naming only the model(s) a column is valid
+  for means every other model in the view still gets ordinary partitioning,
+  exactly as if no override had been given.
+- **Fix: `View.points()`'s internal lon/lat/age rename could silently
+  collide with a source frame's own same-named column.** `prepared =
+  df.rename(columns={lon: "Longitude", lat: "Latitude"})` assumed the
+  target names were free; a source frame that already carries a column
+  literally named `'Longitude'`/`'Latitude'`/`'Age'` -- e.g. a raw gprm
+  loader's own columns, plotted via a caller-computed `lon=`/`lat=` pair
+  instead (exactly the LLSVP viewer's kimberlite mantle-frame star: gprm's
+  `Rocks.Kimberlites` already has real `Longitude`/`Latitude` columns, and
+  the star is drawn from separately-computed `fixed_lon`/`fixed_lat`) --
+  ended up with two columns sharing one name, and every later
+  `row[lon_field]` lookup in `points_from_dataframe` returned a Series, not
+  a scalar (a bare `TypeError`, not a silent wrong answer, but still found
+  by hitting it, not by inspection). Now drops a colliding pre-existing
+  column before renaming. Three new tests in
+  `python/tests/test_view_points.py` (lon/lat collision, age collision, and
+  the ordinary no-collision case is provably unaffected).
+- Export layout: one model exported (every existing page) is byte-for-byte
+  unchanged, `data/<file>.json`. More than one: every model's own
+  `data/<model-slug>/<file>.json`, plus a `reconstructions[]` catalog
+  (`{id, label, anchorPlate, layerUrls}`) and `initialReconstruction` in the
+  recipe alongside the existing `layers[]` (unchanged in shape -- the
+  primary model's own URLs, still the one place every layer's
+  colour/symbol/hover/legend lives). Boundaries/velocities are explicitly
+  NOT multi-model aware yet -- nothing in this viewer uses them, and a
+  per-model series costs 13-76 MB per the reconstructionGroup viewer's own
+  measurements, real future scope rather than assumed to work.
+- **New `js/model-switch.js`, `mountReconstructionSwitcher(recipe, root)`.**
+  A drop-in replacement for `mountExplorer` that degrades straight to it
+  for a recipe with no `reconstructions[]` (every existing page) or fewer
+  than two. For a multi-model recipe: a `<select>` mounted into the legend
+  panel (via two small, additive `mountExplorer` hooks -- `opts.legendExtra`
+  and reading `globe.state` for the live camera/clock), and on change, a
+  FULL REMOUNT into the same root with the new model's layer URLs swapped
+  in and camera/time carried forward as values. Chosen over a surgical
+  in-place patch (mirroring `ReconstructionGroupInstance` exactly): this
+  viewer has no boundaries/velocities layers to avoid re-fetching, and a
+  full remount touches `explorer.js`'s shared draw-loop/legend/hover
+  closures not at all, where a surgical patch would have to rewrite them.
+  `index.html`'s template now imports `mountReconstructionSwitcher` in
+  place of `mountExplorer` directly -- a single-model recipe's behaviour is
+  unaffected.
+- **`symbolPath()`'s `'star'` case**, `restyle()`'s defaults, and
+  `explorer.js`'s `loadLayer()` all gained `starPoints`/`symbol` plumbing
+  two commits ago; this pass's `'diamond'` symbol (kimberlites' plate-frame
+  marker) needed none of that repeated -- already generic.
+
+**Fix: `PolygonLayer` under Robinson no longer draws stray lines for a ring
+crossing the seam.** Found while building the LLSVP viewer (`.continents()`
+alone, Robinson, any centre) — a ring crossing the antimeridian relative to
+the current central meridian used to sweep a straight line back across the
+whole map instead of wrapping. Root cause, not a guess: `polygons.js`'s
+seam-crossing detection/handling (`hasSeamSplit`/`seamSplit`/`mapHalfWidth`)
+was written against `js/robinson.js`'s standalone `Robinson` projector class
+— which nothing in this codebase actually instantiates (`grep -rn "new
+Robinson("` returns nothing). `js/raster-globe.js`'s own `.projector`
+(what every real `geode`-built page actually uses) never implemented that
+contract at all, so the seam path was silently dead code and every ring,
+seam-crossing or not, was filled by the naive closed-path loop.
+
+The proper fix, not a stroke-only fallback: ported `StoryMaps/shared/js/
+robinsonSeams.js` (a small adapter) and its vendored `d3-geo-clip` subtree
+(the actual antimeridian clip-and-rejoin algorithm, ISC-licensed, unmodified
+from `d3-geo` v3.1.1 apart from two `d3-array` imports inlined to stay
+dependency-free) into `js/robinsonSeams.js` and `js/vendor/d3-geo-clip/`.
+`StoryMaps/lips` and `detrital-zircons` had already solved this exact
+problem, per-page, with the same module — this generalises it into
+`polygons.js` itself instead of leaving it a third page's copy-paste, which
+is what `Geode/docs/plans/python-first-viewer-api.md`'s own staging notes
+say never happened when Robinson moved into this repository
+(`robinsonSeams.js` "did not move, because it pulls a vendored d3-geo
+subtree with it").
+
+`polygons.js`'s `projectRings()` now takes a `canSplitRings` path
+(`projector.centreLon`/`mapHalfWidth`/`projectDelta`, all optional) that
+converts a seam-crossing ring back to lon/lat, splits it into fillable
+pieces with `splitRingAtSeam`, and fills each piece independently — ahead of
+the old stroke-only fallback, which stays in place for a projector that
+only implements the older contract. `raster-globe.js`'s `.projector` getter
+now exposes all three for Robinson (`undefined` otherwise, same convention
+`axis` already uses); `mapHalfWidth` reduces to exactly `radius` in this
+class's own `_robinsonR` scaling convention, worked out algebraically and
+left as a comment rather than a magic number.
+
+Also fixed in the same pass: `artifact.py`'s JS bundling only ever copied
+top-level `.js`/`.css` files into an exported page's `lib/` — silently
+dropping the new vendored `vendor/d3-geo-clip/` subdirectory from every
+export. Now copies directories too.
+
+Verified against the real bug: `TorsvikCocks2017` continents under
+Robinson, centred at `(110, 0)` (the LLSVP viewer's own choice) and `(0, 0)`
+— re-screenshotted with Playwright, stray lines gone at both. The ported
+module's output checked byte-for-byte against the original StoryMaps
+`robinsonSeams.js` on the real "East Antarctica" ring (the one its own pole-
+vertex-dropping fix names by name): identical. One residual, pre-existing
+characteristic, not a regression — a ring that wraps close to a pole (East
+Antarctica) still projects somewhat flattened along the map's bottom edge,
+because the vendored clip's rejoin step legitimately produces a boundary
+that follows the frame there, and this codebase's straight-line-between-
+points rendering doesn't know to curve along it. The *original* StoryMaps
+module produces byte-identical output for that ring, so this is not
+something the port introduced or regressed.
+
+Three additions scoped for Geode's LLSVP/Deep Mantle Upwelling viewer plan
+(`Geode/docs/plans/llsvp-viewer.md`), which needs a one-sided preview
+window on a point layer, a static (never-reconstructed) raster
+background, and — found only once the real LIP dataset was actually
+wired up against a real Reconstruction Model — a way to trust an
+existing plate assignment. None of the three existed before.
+
+- **`View.points()` gains `window=`, meaningful only with
+  `lifespan="range"`.** A point that should preview in the run-up to some
+  later event and then disappear (not persist — that's `lifespan="since"`)
+  needs `from`/`to` bounds, which `points.js`'s `range` lifespan already
+  reads, but nothing on the Python side could set them; `age`/`lon`/`lat`
+  were the only column mappings `.points()` exposed. Rather than a general
+  `from_field`/`to_field` column-mapping addition, `window` computes
+  `from = age + window, to = age` internally from the single `age` column
+  already being carried — smaller, and fits the actual recurring shape of
+  this need (a single global width, not a per-row one) better than generic
+  column mapping would. Carried through via the same `fields`-passthrough
+  mechanism `hover`/`group` already use, under the two literal keys
+  `points.js` reads — no changes needed in `petrify/points.py` or any JS
+  at all. Verified directly (no pygplates needed — `view.py` has none of
+  that as a module-level dependency): `from`/`to` compute correctly,
+  `window=` without `lifespan="range"` raises, `lifespan="range"` without
+  `window` is unchanged from today's behaviour.
+- **New `View.background(image, ...)` verb**, and a `"background"` recipe
+  key alongside `layers[]` (not inside it — the base texture is set once
+  on `RasterGlobe`, not drawn in overlay draw order). `js/raster-globe.js`
+  already renders a static, non-reconstructed raster — every `geode`-built
+  page instantiates it, but nothing on the Python/recipe side has ever
+  called its `loadTextures()`; the `ocean` disc has stood in for every
+  page so far. A single-frame manifest (`{"frames": [{"age": 0, "file":
+  ...}]}`) is the degenerate case of the paleogeography series
+  `loadTextures()` already handles — checked `_renderRaster()` directly:
+  with one frame, `span` is `0` and `mix` is forced to `0`, so this needed
+  no shader or cross-fade changes. `.background()` replaces the default
+  `ocean` layer rather than stacking with it, since both answer the same
+  "what gives the globe a body" question. Verified end-to-end through a
+  real `View.export()` (image copied, manifest written in the exact shape
+  `loadTextures()` expects, `ocean` absent from `layers[]`,
+  `source`/`doi`/`caption` surviving into `recipe["background"]`) —
+  caught and fixed one bug in the process: those three arguments were
+  first stored under a `_meta` key, which `artifact.py`'s `_public()`
+  strips before *any* layer's spec is written, so they were silently lost
+  until moved to plain (non-underscore) keys, the same convention
+  `label`/`legend_title` already use.
+- **`View.points()` gains `plate_id=`, a column name.** Found by actually
+  running the real `CEED6_LIPCentersAround5Ma.gpml` compilation (31 LIPs)
+  against Torsvik & Cocks (2017): 16 of 31 -- mostly oceanic ones (Broken
+  Ridge, Kerguelen, Ontong Java, Shatsky Rise...) -- fell outside every
+  static polygon and were silently pinned at their present-day position,
+  even though the source file already carries its own `PLATEID1` for
+  every feature. `points_from_dataframe()` always partitioned by
+  point-in-polygon before this and had no way to be told "trust this
+  column instead" -- reasonable for the deposit compilations it was
+  designed around, wrong for a compilation whose plate ids reflect real
+  domain expertise partitioning cannot recover. `plate_id_field` (petrify)
+  /`plate_id` (geode) overrides only rows where the column is non-null and
+  non-zero; partitioning still runs for every row, both to fill in
+  anything the column leaves out and because it is what sets the drawn
+  feature's own `reconstruction_plate_id` for the (unexposed-by-`geode`)
+  `trajectory` transport. An overridden row's `plate_begin_age` is left
+  `None` (always valid), since the age that partitioning found belongs to
+  a different polygon, not the supplied plate. `unassigned`'s count (the
+  "N points fell outside every static polygon" warning) is reduced by
+  however many rows got overridden, so the warning still means what it
+  says. Verified end-to-end on the real dataset: 0 unassigned, all 31
+  plate ids matching the source file's own `PLATEID1` exactly, cache
+  fingerprint extended to include the override column so a rebuild with a
+  different `plate_id=` cannot hit a stale cache entry.
+
+Three more additions, all found extending the same LLSVP viewer once the
+three above were in place and its author asked for a richer eruption
+marker: a big, obvious symbol for the eruption itself, and a second,
+permanently fixed marker for where it happened relative to the (also
+fixed) LLSVP backdrop, distinct from the existing blue dot that tracks
+where the erupted material has been carried since.
+
+- **`View.points()` gains `symbol=`**, the whole layer's marker shape
+  (`'circle'` the default, `'square'`, `'diamond'`, `'triangle'`,
+  `'triangle-down'`, `'hexagon'`, `'cross'`, now also `'star'`).
+  `points.js`'s `symbolPath()` already dispatches on a `symbol` string per
+  point/category — a five-pointed star was the only shape missing — but
+  the layer-wide default baked into `restyle()` was a hardcoded `'circle'`
+  literal, not read from `this.options` at all, so there was no way for a
+  whole layer to ask for anything else without a `style_js` escape hatch
+  for what is a one-line, page-wide choice. Now `this.options.symbol ||
+  'circle'`, threaded from the recipe the same way `size`/`keylineAlpha`
+  already are (`explorer.js`'s `loadLayer` now passes `symbol: spec.symbol
+  ?? 'circle'` into `PointLayer.load()`).
+- **`window=`, with `lifespan="range"`, now also accepts a `(before,
+  after)` pair**, not just a single number. The single-number case
+  (`from = age + window, to = age`) is unchanged and still means "visible
+  only in the run-up to `age`, never after" — right for a preview. A pair
+  instead brackets `age` on both sides (`from = age + before, to = age -
+  after`), for a brief, symmetric pulse marking the event itself, which a
+  one-sided window cannot express (it can end exactly at `age`, never
+  after it). No JS change: still just the same `from`/`to` fields
+  `points.js`'s `range` lifespan already reads.
+- **An explicit `0` in `plate_id=` is now a real override — the anchor
+  plate, i.e. "hold this point at its literal position forever" — not a
+  no-op indistinguishable from "no override".** Before, `points_from_
+  dataframe()`'s override loop treated `given == 0` exactly like a null/NaN
+  cell: skipped, deferring to whatever partitioning found. That makes it
+  impossible to ever explicitly ask for the anchor plate through this
+  column, which is exactly what a marker meant to sit at a literal,
+  never-reconstructed lon/lat needs (the LLSVP viewer's new "eruption
+  site, mantle frame" star: reconstructed once, in Python, to its
+  eruption-age paleoposition, then never rotated again). Distinguishing
+  the two required a second look at `points.js`'s own `_plateValidAt()`,
+  which has a *deliberate*, separate reason to distrust plate 0: when
+  partitioning itself falls through to plate 0 (a point outside every
+  static polygon), the point is shown only at the present, on the theory
+  that "unassigned" is not the same claim as "assigned to the anchor" and
+  showing it moving-with-nothing at every past time would misrepresent
+  data that was never really reconstructed at all. An override to 0 is
+  the opposite claim — the caller looked at this specific point and
+  decided it belongs at the anchor — so it needs to bypass that gate
+  rather than trigger it. Both Python and JS now carry a `plate_forced`
+  flag, set only by an explicit override (any value, including 0), which
+  `_plateValidAt()` checks first and trusts unconditionally. Covered by
+  new tests on both sides: `python/tests/test_points.py` (override to a
+  real plate, null leaves partitioning alone, explicit `0` forces the
+  anchor and is distinguished from an already-unassigned row in the
+  `unassigned` count) and `test/points.test.mjs` (an untrusted plate-0
+  point is hidden before the present; a `plate_forced` one is not).
+
+Two smaller follow-ups, once the LLSVP viewer's author actually looked at the
+result and asked for the eruption star to read as more obviously "the main
+event": `symbolPath()`'s `'star'` case had a point count hardcoded to five,
+and there was no layer-wide way to ask for a thicker keyline than the
+existing `keyline_alpha` (opacity, not weight) controls.
+
+- **`symbol='star'` point count is now `starPoints=`**, a layer-wide style
+  option (default 5, unchanged) resolved and passed through exactly like
+  `symbol`/`size` already are — `View.points()` gains a matching
+  `star_points=` kwarg. `symbolPath()` itself only needed the hardcoded `5`
+  and `10` replaced with the parameter and `points * 2`; the geometry was
+  already general.
+- **`View.points()` gains `keyline_width=`.** `points.js` already read a
+  layer-wide `this.options.keylineWidth` (`explorer.js`'s `loadLayer` was
+  already passing `spec.keylineWidth ?? 0.6` through) — nothing on the
+  Python side had ever set it in a recipe, so every layer got the same
+  0.6px pen regardless of how bold a mark needed to be. Threaded through
+  the same way `symbol` is: `spec["keylineWidth"] = keyline_width` only
+  when given, so an unset call is byte-identical to before.
+- **`'star'`'s inner/outer radius ratio is now 0.5, not ~0.38.** Asked for
+  after switching from 5 to 7-8 points: the tighter ratio, fine for a
+  classic five-point star, reads as thin and spiky at higher point counts.
+  A single shared constant, not configurable per layer — no caller has
+  asked for the old ratio, and it is one visual language for the shape,
+  not a per-page choice like point count or colour.
+
 ## v0.15.0
 
 Two fixes, both found while Geode built a "Map Orientation" control (an

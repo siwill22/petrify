@@ -31,6 +31,7 @@ import {
   themeById, outlineColour, boundaryStyle, boundaryDecoration, velocityStyle,
 } from './themes.js';
 import { hexToRgb } from './colour.js';
+import { symbolPath } from './points.js';
 import { attachHover } from './hover.js';
 import { attachTimeSeries } from './timeseries-panel.js';
 import { attachDistanceHeatmap } from './distance-heatmap-panel.js';
@@ -257,10 +258,17 @@ function parseHash(hash) {
  *
  * @param recipe  the view record (see SCHEMA.md, "Explorer recipe")
  * @param root    an element to fill; it is emptied first
+ * @param opts.legendExtra  an element inserted first in the legend panel, ahead
+ *                of the provenance/credit rows -- the hook `model-switch.js`
+ *                mounts a reconstruction-model `<select>` into, so a page with
+ *                `recipe.reconstructions` gets it without a second UI convention.
  * @returns       { globe, layers, setTime, render, recipe } for anything a page
- *                wants to do on top -- the escape hatch that is not `styleJs`
+ *                wants to do on top -- the escape hatch that is not `styleJs`.
+ *                `globe.state` (lon/lat/zoom/age) is the live camera/clock, for
+ *                a caller (e.g. a reconstruction-model swap) that remounts into
+ *                the same `root` and wants to carry the view forward.
  */
-export async function mountExplorer(recipe, root) {
+export async function mountExplorer(recipe, root, opts = {}) {
   if (recipe.explorer !== 1) {
     throw new Error(`unsupported explorer recipe version ${recipe.explorer}`);
   }
@@ -294,6 +302,15 @@ export async function mountExplorer(recipe, root) {
   const globe = new RasterGlobe(dom.globeEl,
     { projection: recipe.projection ?? 'orthographic' });
 
+  // `recipe.background` is the globe's own base texture (a single-frame case of the
+  // same paleogeography-series manifest RasterGlobe already knows how to load), not a
+  // layer in draw order -- kicked off here, alongside the layer loads below, rather
+  // than awaited immediately, so an image fetch never blocks vector layers from
+  // starting theirs.
+  const backgroundLoad = recipe.background
+    ? globe.loadTextures(recipe.background.url)
+    : Promise.resolve();
+
   /* ---- layers -------------------------------------------------------------- */
 
   const specs = recipe.layers ?? [];
@@ -303,9 +320,12 @@ export async function mountExplorer(recipe, root) {
   for (const spec of specs) {
     if (spec.kind === 'points') inkBooks.set(spec, makeInkBook(spec, theme, resolve));
   }
-  const loaded = await Promise.all(specs.map((spec) => loadLayer(spec, {
-    theme, resolve, pen, getTime, inks: inkBooks.get(spec),
-  })));
+  const [loaded] = await Promise.all([
+    Promise.all(specs.map((spec) => loadLayer(spec, {
+      theme, resolve, pen, getTime, inks: inkBooks.get(spec),
+    }))),
+    backgroundLoad,
+  ]);
 
   const layers = {};
   specs.forEach((spec, i) => { layers[spec.id ?? spec.kind] = loaded[i]; });
@@ -413,9 +433,13 @@ export async function mountExplorer(recipe, root) {
 
   const legendBody = panelSection(dom.legend, recipe.legendTitle ?? 'Legend');
 
-  // First in the panel, not last: a reader who never scrolls the legend should still
-  // see this. It used to sit after the credits, below everything else, which is
-  // exactly why it went unnoticed.
+  // Ahead of even provenance: a reconstruction-model switcher is a statement about
+  // what the whole map currently shows, closer to the header than to a credit line.
+  if (opts.legendExtra) legendBody.append(opts.legendExtra);
+
+  // First in the panel (after any model switcher), not last: a reader who never
+  // scrolls the legend should still see this. It used to sit after the credits,
+  // below everything else, which is exactly why it went unnoticed.
   if (recipe.provenance) legendBody.append(buildProvenance(recipe.provenance, root));
 
   if (rasterSpecs.length) {
@@ -686,6 +710,8 @@ async function loadLayer(spec, ctx) {
 
       return PointLayer.load(spec.url, {
         size: spec.size ?? 3.4,
+        symbol: spec.symbol ?? 'circle',
+        starPoints: spec.starPoints ?? 5,
         keyline: spec.keyline === null ? null
           : rgba(resolve(spec.keyline ?? '@page'), spec.keylineAlpha ?? 0.55),
         keylineWidth: spec.keylineWidth ?? 0.6,
@@ -822,17 +848,66 @@ function buildRasterLegend(specs, select) {
   return wrap;
 }
 
-/** One toggle row per group, each showing the symbol used on the map. */
+/**
+ * The legend's marker swatch: the layer's own symbol, drawn by the same
+ * `symbolPath` the map uses, so a diamond layer's key is a diamond. A `style_js`
+ * layer can vary its symbol per point, so it keeps the neutral circle.
+ */
+function symbolSwatch(spec, fill, keyline) {
+  const size = 14;
+  const dpr = globalThis.devicePixelRatio || 1;
+  const canvas = document.createElement('canvas');
+  canvas.width = size * dpr;
+  canvas.height = size * dpr;
+  canvas.style.width = `${size}px`;
+  canvas.style.height = `${size}px`;
+  canvas.setAttribute('aria-hidden', 'true');
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+  ctx.scale(dpr, dpr);
+  const symbol = spec.styleJs ? 'circle' : (spec.symbol ?? 'circle');
+  ctx.beginPath();
+  symbolPath(ctx, symbol, size / 2, size / 2, symbol === 'circle' ? 4.4 : 4,
+    spec.starPoints ?? 5);
+  ctx.lineJoin = 'round';
+  if (symbol === 'cross') {
+    ctx.strokeStyle = fill;
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+  } else {
+    ctx.fillStyle = fill;
+    ctx.fill();
+    if (keyline) {
+      ctx.strokeStyle = keyline;
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
+    }
+  }
+  return canvas;
+}
+
+/**
+ * A layer split by `group=` gets a heading, one toggle row per category, and an
+ * all/none shortcut. A layer without groups (the common case: one `.points()` call,
+ * one kind of thing) is a single row -- swatch, name, live count -- that toggles the
+ * whole layer (`layer.visible`); no heading repeating the same name, no button
+ * duplicating the row. Either way a row that is off fades rather than disappearing.
+ */
 function buildPointLegend(layer, spec, inks, render) {
-  const wrap = el('div', 'dtm-legend-group');
-  const head = el('div', 'dtm-legend-grouphead');
-  if (spec.legend?.title) head.append(el('h3', null, escapeHtml(spec.legend.title)));
-  const allBtn = el('button', 'dtm-legend-all', 'none');
-  head.append(allBtn);
-  wrap.append(head);
+  const hasCategories = Object.keys(layer.categories ?? {}).length > 0;
+  const wrap = el('div', hasCategories ? 'dtm-legend-group' : 'dtm-legend-single');
+  let allBtn = null;
+  if (hasCategories) {
+    const head = el('div', 'dtm-legend-grouphead');
+    if (spec.legend?.title) head.append(el('h3', null, escapeHtml(spec.legend.title)));
+    allBtn = el('button', 'dtm-legend-all', 'none');
+    head.append(allBtn);
+    wrap.append(head);
+  }
 
   const list = el('ul', 'dtm-legend-list');
   wrap.append(list);
+  const keyline = layer.options?.keyline ?? null;
 
   // Totals are of the whole dataset; the live count beside each row is of what is
   // showing NOW, which under lifespan:'since' means "how many had already formed by
@@ -844,51 +919,65 @@ function buildPointLegend(layer, spec, inks, render) {
   const countEls = {};
   const showCounts = spec.legend?.counts !== false;
 
-  for (const [type, cat] of Object.entries(layer.categories ?? {})) {
+  function addRow(id, label, ink, total, isOn, setOn) {
     const li = el('li');
-    // The BRIGHT ink, always -- a legend row showing the faint variant would be
-    // reporting what the map looks like at the current time rather than what the
-    // category is, and under a fade of 0.07 it would be invisible.
-    const ink = inks.for(type).bright;
-    li.innerHTML = `<span class="dtm-swatch dtm-swatch-sym">`
-      + `<svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">`
-      + `<circle cx="7" cy="7" r="4.4" fill="${escapeHtml(ink)}"/></svg></span>`
-      + `<span>${escapeHtml(cat.label || type)}`
+    const swatch = el('span', 'dtm-swatch dtm-swatch-sym');
+    swatch.append(symbolSwatch(spec, ink, keyline));
+    li.append(swatch);
+    li.insertAdjacentHTML('beforeend', `<span>${escapeHtml(label)}`
       + (showCounts ? `<span class="dtm-legend-count"> · 0</span>` : '')
-      + `</span>`;
-    li.title = `${totals[type] || 0} in the dataset`;
-    if (showCounts) countEls[type] = li.querySelector('.dtm-legend-count');
+      + `</span>`);
+    li.title = `${total} in the dataset -- click to show/hide`;
+    if (showCounts) countEls[id] = li.querySelector('.dtm-legend-count');
 
     li.addEventListener('click', () => {
-      layer.types[type] = !layer.types[type];
-      li.classList.toggle('is-off', !layer.types[type]);
+      setOn(!isOn());
+      li.classList.toggle('is-off', !isOn());
       render();
       syncAll();
     });
     list.append(li);
-    rows.push([type, li]);
+    rows.push({ li, isOn, setOn });
+  }
+
+  if (hasCategories) {
+    for (const [type, cat] of Object.entries(layer.categories)) {
+      // The BRIGHT ink, always -- a legend row showing the faint variant would be
+      // reporting what the map looks like at the current time rather than what the
+      // category is, and under a fade of 0.07 it would be invisible.
+      addRow(type, cat.label || type, inks.for(type).bright, totals[type] || 0,
+        () => layer.types[type] !== false,
+        (on) => { layer.types[type] = on; });
+    }
+  } else {
+    addRow('__layer', spec.legend?.title ?? 'Show', inks.for(null).bright,
+      layer.points.length,
+      () => layer.visible,
+      (on) => { layer.visible = on; });
   }
 
   function syncAll() {
-    allBtn.textContent = rows.some(([t]) => layer.types[t]) ? 'none' : 'all';
+    if (allBtn) allBtn.textContent = rows.some((r) => r.isOn()) ? 'none' : 'all';
   }
 
-  allBtn.addEventListener('click', () => {
-    const anyOn = rows.some(([t]) => layer.types[t]);
-    for (const [type, li] of rows) {
-      layer.types[type] = !anyOn;
-      li.classList.toggle('is-off', anyOn);
-    }
-    render();
-    syncAll();
-  });
+  if (allBtn) {
+    allBtn.addEventListener('click', () => {
+      const anyOn = rows.some((r) => r.isOn());
+      for (const r of rows) {
+        r.setOn(!anyOn);
+        r.li.classList.toggle('is-off', anyOn);
+      }
+      render();
+      syncAll();
+    });
+  }
   syncAll();
 
   return {
     node: wrap,
     update() {
-      for (const [type, node] of Object.entries(countEls)) {
-        node.textContent = ` · ${layer.liveCount(type)}`;
+      for (const [id, node] of Object.entries(countEls)) {
+        node.textContent = ` · ${layer.liveCount(hasCategories ? id : null)}`;
       }
     },
   };

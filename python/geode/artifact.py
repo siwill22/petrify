@@ -18,6 +18,7 @@ import os
 import shutil
 
 from .build import Builder
+from .view import MODEL_CREDITS
 from . import script as view_script
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -35,12 +36,15 @@ INDEX_HTML = '''<!doctype html>
 <body>
 <div id="app"></div>
 <script type="module">
-import {{ mountExplorer }} from './lib/explorer.js';
+import {{ mountReconstructionSwitcher }} from './lib/model-switch.js';
 
 const app = document.getElementById('app');
 try {{
   const recipe = await (await fetch('view.json')).json();
-  await mountExplorer(recipe, app);
+  // Degrades straight to mountExplorer for a recipe with no reconstructions[]
+  // (today's every single-model page) -- this import replaces mountExplorer's
+  // own here only, never a behaviour change for a single-model recipe.
+  await mountReconstructionSwitcher(recipe, app);
 }} catch (err) {{
   console.error(err);
   app.textContent = 'Could not load: ' + err.message;
@@ -100,87 +104,164 @@ def export(view, out_dir, quiet=False, cache=None, overwrite=True):
 
     # -- data ---------------------------------------------------------------
 
-    layers = []
+    # One model (today's every existing page): output layout is exactly what it
+    # always was, `data/<file>.json`, byte-for-byte. More than one: every model
+    # gets its own subdirectory, `data/<model-slug>/<file>.json`, and the recipe
+    # gains a `reconstructions[]` catalog (see below) a page can offer a live
+    # toggle over -- `layers[]` itself stays the primary/initial model's own URLs,
+    # the shared template every layer's colour/symbol/hover/legend lives in once
+    # regardless of how many models are exported.
+    model_names = view.reconstructions
+    multi = len(model_names) > 1
+
+    def _slug(name):
+        return name.lower()
+
+    def _model_dir(name):
+        return os.path.join(data_dir, _slug(name)) if multi else data_dir
+
+    def _model_url(name, filename):
+        return "data/{}/{}".format(_slug(name), filename) if multi else \
+            "data/{}".format(filename)
+
+    # Boundaries and velocities are built per model, like every other reconstructed
+    # layer: switching the model must move the whole map, plate boundaries included.
     needs_series = any(lyr["kind"] in ("boundaries", "velocities")
                        for lyr in view._layers)
-    series_dir = None
-    if needs_series:
-        b = next((l for l in view._layers if l["kind"] == "boundaries"), {})
-        v = next((l for l in view._layers if l["kind"] == "velocities"), {})
-        series_dir = builder.series(tessellate=b.get("tessellate", 0.5),
-                                    healpix_n=v.get("healpixN", 8),
-                                    delta_time=v.get("deltaTime", 1.0))
+    b_spec = next((l for l in view._layers if l["kind"] == "boundaries"), {})
+    v_spec = next((l for l in view._layers if l["kind"] == "velocities"), {})
 
-    for spec in view._layers:
-        kind = spec["kind"]
-        out = _public(spec)
+    layers = []
+    reconstructions = []
 
-        if kind == "ocean":
-            layers.append(out)
+    for model_name in model_names:
+        model_dir = _model_dir(model_name)
+        os.makedirs(model_dir, exist_ok=True)
+        primary = model_name == view.reconstruction
+        layer_urls = {}
+        series_dir = None
+        if needs_series:
+            series_dir = builder.series(tessellate=b_spec.get("tessellate", 0.5),
+                                        healpix_n=v_spec.get("healpixN", 8),
+                                        delta_time=v_spec.get("deltaTime", 1.0),
+                                        model_name=model_name)
 
-        elif kind == "continents":
-            src = builder.polygons(which=spec["which"], tolerance=spec["tolerance"])
-            name = "{}.json".format(spec["which"])
-            _copy(os.path.join(src, name), os.path.join(data_dir, name))
-            out["url"] = "data/{}".format(name)
-            layers.append(out)
+        for spec in view._layers:
+            kind = spec["kind"]
+            out = _public(spec)
 
-        elif kind == "boundaries":
-            _copy(os.path.join(series_dir, "boundaries.json"),
-                  os.path.join(data_dir, "boundaries.json"))
-            _copy(os.path.join(series_dir, "frames"),
-                  os.path.join(data_dir, "frames"))
-            out["url"] = "data/boundaries.json"
-            layers.append(out)
+            if kind == "ocean":
+                if primary:
+                    layers.append(out)
+                continue
 
-        elif kind == "raster":
-            from petrify.raster import colour_stops, export_raster
-            stops = colour_stops(spec["_colours"])
-            rel = os.path.join("rasters", spec["id"])
-            export_raster(spec["_frames"], spec["_lon"], spec["_lat"],
-                          os.path.join(data_dir, rel), stops,
-                          spec["range"][0], spec["range"][1], scale=spec["scale"],
-                          width=spec["width"], nan_colour=spec["nanColour"],
-                          times=range(view.start, view.end + 1, view.step),
-                          quiet=quiet)
-            out["url"] = "data/{}/frames.json".format(rel)
-            out["colourbar"] = {"stops": stops, "min": spec["range"][0],
-                                "max": spec["range"][1], "scale": spec["scale"]}
-            layers.append(out)
+            elif kind == "continents":
+                src = builder.polygons(which=spec["which"], tolerance=spec["tolerance"],
+                                       model_name=model_name)
+                name = "{}.json".format(spec["which"])
+                _copy(os.path.join(src, name), os.path.join(model_dir, name))
+                out["url"] = _model_url(model_name, name)
+                layer_urls[spec["id"]] = out["url"]
 
-        elif kind == "velocities":
-            _copy(os.path.join(series_dir, "velocities.json"),
-                  os.path.join(data_dir, "velocities.json"))
-            out["url"] = "data/velocities.json"
-            layers.append(out)
+            elif kind == "boundaries":
+                _copy(os.path.join(series_dir, "boundaries.json"),
+                      os.path.join(model_dir, "boundaries.json"))
+                _copy(os.path.join(series_dir, "frames"),
+                      os.path.join(model_dir, "frames"))
+                out["url"] = _model_url(model_name, "boundaries.json")
+                layer_urls["boundaries"] = out["url"]
 
-        elif kind == "points":
-            name = "{}.json".format(spec["id"])
-            if "_positions" in spec:
-                builder.supplied_points(spec, os.path.join(data_dir, name))
+            elif kind == "velocities":
+                _copy(os.path.join(series_dir, "velocities.json"),
+                      os.path.join(model_dir, "velocities.json"))
+                out["url"] = _model_url(model_name, "velocities.json")
+                layer_urls["velocities"] = out["url"]
+
+            elif kind == "raster":
+                # Not reconstructed: one series serves every model.
+                if not primary:
+                    continue
+                from petrify.raster import colour_stops, export_raster
+                stops = colour_stops(spec["_colours"])
+                rel = os.path.join("rasters", spec["id"])
+                export_raster(spec["_frames"], spec["_lon"], spec["_lat"],
+                              os.path.join(data_dir, rel), stops,
+                              spec["range"][0], spec["range"][1], scale=spec["scale"],
+                              width=spec["width"], nan_colour=spec["nanColour"],
+                              times=range(view.start, view.end + 1, view.step),
+                              quiet=quiet)
+                out["url"] = "data/{}/frames.json".format(rel)
+                out["colourbar"] = {"stops": stops, "min": spec["range"][0],
+                                    "max": spec["range"][1], "scale": spec["scale"]}
+
+            elif kind == "points":
+                name = "{}.json".format(spec["id"])
+                src = None
+                if "_positions" in spec:
+                    # Supplied positions are the caller's own and model-independent.
+                    if primary:
+                        builder.supplied_points(spec, os.path.join(data_dir, name))
+                    out["url"] = "data/{}".format(name)
+                else:
+                    src = builder.points(spec, model_name=model_name)
+                    _copy(os.path.join(src, "points.json"), os.path.join(model_dir, name))
+                    out["url"] = _model_url(model_name, name)
+                layer_urls[spec["id"]] = out["url"]
+                if "_style_js_path" in spec:
+                    # Not model data -- the same style hook applies under every
+                    # model, so it is written once, at the page's top level.
+                    _copy(spec["_style_js_path"],
+                          os.path.join(data_dir, spec["styleJs"]))
+                    out["styleJs"] = "data/{}".format(spec["styleJs"])
+                if spec.get("_trail") and src is not None:
+                    # The trail is its own points layer, drawn BEFORE the moving symbols
+                    # so they sit on top of it. It shares their styling; a style module
+                    # tells a trail vertex apart by its `segment` field.
+                    trail_id = "{}Trail".format(spec["id"])
+                    trail_name = "{}.json".format(trail_id)
+                    _copy(os.path.join(src, "trail.json"),
+                          os.path.join(model_dir, trail_name))
+                    trail = dict(out, id=trail_id, url=_model_url(model_name, trail_name),
+                                 lifespan="always", connectLive=True, connectBy="segment",
+                                 legend=False)
+                    layer_urls[trail_id] = trail["url"]
+                    if primary:
+                        layers.append(trail)
+
             else:
-                src = builder.points(spec)
-                _copy(os.path.join(src, "points.json"), os.path.join(data_dir, name))
-            out["url"] = "data/{}".format(name)
-            if "_style_js_path" in spec:
-                _copy(spec["_style_js_path"],
-                      os.path.join(data_dir, spec["styleJs"]))
-                out["styleJs"] = "data/{}".format(spec["styleJs"])
-            if spec.get("_trail"):
-                # The trail is its own points layer, drawn BEFORE the moving symbols so
-                # they sit on top of it. It shares their styling; a style module tells
-                # a trail vertex apart by its `segment` field.
-                trail = dict(out, id="{}Trail".format(spec["id"]),
-                             url="data/{}Trail.json".format(spec["id"]),
-                             lifespan="always", connectLive=True, connectBy="segment",
-                             legend=False)
-                _copy(os.path.join(src, "trail.json"),
-                      os.path.join(data_dir, "{}Trail.json".format(spec["id"])))
-                layers.append(trail)
-            layers.append(out)
+                raise ValueError("cannot export layer kind {!r}".format(kind))
 
-        else:
-            raise ValueError("cannot export layer kind {!r}".format(kind))
+            if primary:
+                layers.append(out)
+
+        if multi:
+            reconstructions.append({
+                "id": _slug(model_name), "label": MODEL_CREDITS.get(model_name, model_name),
+                "anchorPlate": view.anchor_plates.get(model_name, 0),
+                "layerUrls": layer_urls,
+            })
+
+    # -- background raster ----------------------------------------------------
+
+    # Not a `layers[]` entry: it is the globe's base texture, set once on the
+    # RasterGlobe host rather than drawn as an overlay in draw order, so it gets
+    # its own top-level recipe key the same way `charts`/`distanceHeatmap` do.
+    background = None
+    if view._background:
+        bg = view._background
+        src = bg["_image_path"]
+        ext = os.path.splitext(src)[1] or ".png"
+        image_name = "background{}".format(ext)
+        _copy(src, os.path.join(data_dir, image_name))
+        manifest_name = "background.json"
+        # A single-frame manifest in RasterGlobe's own format (js/raster-globe.js's
+        # `loadTextures()`) -- a static raster is the degenerate case of a
+        # paleogeography series, not a different mechanism, so it reuses that
+        # loader unchanged rather than needing a second texture-loading path.
+        _write(os.path.join(data_dir, manifest_name),
+               json.dumps({"frames": [{"age": 0, "file": image_name}]}))
+        background = _public(bg)
+        background["url"] = "data/{}".format(manifest_name)
 
     # -- charts --------------------------------------------------------------
 
@@ -248,6 +329,11 @@ def export(view, out_dir, quiet=False, cache=None, overwrite=True):
                             "sources": sources}
     if heatmap:
         recipe["distanceHeatmap"] = heatmap
+    if multi:
+        recipe["reconstructions"] = reconstructions
+        recipe["initialReconstruction"] = _slug(view.reconstruction)
+    if background:
+        recipe["background"] = background
 
     # -- provenance ----------------------------------------------------------
 
@@ -299,8 +385,12 @@ def export(view, out_dir, quiet=False, cache=None, overwrite=True):
            README.format(title=view.title, caption=view.caption_text or ""))
 
     for name in sorted(os.listdir(JS_DIR)):
-        if name.endswith((".js", ".css")):
-            _copy(os.path.join(JS_DIR, name), os.path.join(lib_dir, name))
+        src = os.path.join(JS_DIR, name)
+        # Files: only .js/.css. Directories are copied whole -- e.g. vendor/d3-geo-clip/,
+        # a vendored third-party subtree `robinsonSeams.js` imports from, which a name-
+        # extension filter alone would silently drop from the exported artifact.
+        if name.endswith((".js", ".css")) or os.path.isdir(src):
+            _copy(src, os.path.join(lib_dir, name))
 
     if not quiet:
         _report(out_dir)
