@@ -6,6 +6,39 @@ decides whether to update by reading this file, not by reading the diff.
 
 ## Unreleased
 
+### Hotspot viewer branch (`hotspot-viewer`)
+
+`geode-tracks` and `llsvp-viewer-additions` merged, plus what a four-model hotspot
+viewer needed (first consumer: GeodeViewers/Hotspots). Nothing changes for a
+single-model page.
+
+- **Every reconstructed layer is per model on a multi-model view, boundaries included.**
+  `llsvp-viewer-additions` built boundaries and velocities for the primary model only, so
+  switching the model left the first model's plate boundaries on screen under the second
+  model's continents.
+- **`View.points(df={model: DataFrame})`**: data computed separately under each model
+  (a predicted hotspot track's plates and flanks differ between models), same columns,
+  any rows. The `{model: column}` lon/lat dicts only covered one row per point.
+- **`View.points(connect_by=, connect_width=)`**: one line per value of a column through
+  the live points (`PointLayer` `connectBy`, already in `geode-tracks`, had no Python
+  entry point).
+- **`View.tracer()` and `js/tracer.js`**: click the map at any time and the point is
+  carried forward on the resolved rigid plates, 1 Myr at a time, from a per-model 0.25°
+  plate-id grid and the plates' rotations (`petrify.tracer.export_tracer`). A plate change
+  that pygplates' `DefaultDeactivatePoints` would stop on is reported; when the two plates
+  meet at a subduction zone (exported per Myr) it is a consumption, and the site is then
+  carried on the upper plate (where accreted material would be). Checked against
+  `TopologicalModel` on 600 random points per model (M22, MA16, M25, M16): the same
+  present-day position where both keep the point, consumption within 1 Myr, 1.5-2% of
+  points disagreeing on whether they are consumed (grid resolution near boundaries).
+- A multi-model `.continents()` uses a model's own other polygon set when it lacks the
+  requested one (Muller2016 has coastlines only), never another model's.
+- A `trail=True` track's trail is a line (`symbol: 'none'`) unless a style module
+  draws its vertices; with the moving symbol's marker at every row it read as beads.
+- The model switch now updates the credit line to the model on screen.
+- Both Robinson seam fixes are kept: `seamSplit` (main) for lines and `splitRingAtSeam`
+  (`llsvp-viewer-additions`) for filling seam-crossing rings.
+
 ### Tracks
 
 Things whose position at each time is known and is not carried by any plate --

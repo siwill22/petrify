@@ -35,6 +35,7 @@ import { symbolPath } from './points.js';
 import { attachHover } from './hover.js';
 import { attachTimeSeries } from './timeseries-panel.js';
 import { attachDistanceHeatmap } from './distance-heatmap-panel.js';
+import { TopologyTracer, TraceOverlay, screenToLonLat, tracerState } from './tracer.js';
 
 /* ---- small helpers -------------------------------------------------------- */
 
@@ -437,6 +438,14 @@ export async function mountExplorer(recipe, root, opts = {}) {
   // what the whole map currently shows, closer to the header than to a credit line.
   if (opts.legendExtra) legendBody.append(opts.legendExtra);
 
+  // The tracer's readout is the answer to a click, so it sits at the top where it is
+  // seen without scrolling the legend.
+  const tracerSpec = specs.find((s) => s.kind === 'tracer');
+  if (tracerSpec) {
+    legendBody.append(buildTracerPanel(layers[tracerSpec.id ?? 'tracer'], tracerSpec,
+      dom.stage, globe, getTime, scheduleRender, recipe.credit?.modelLabel));
+  }
+
   // First in the panel (after any model switcher), not last: a reader who never
   // scrolls the legend should still see this. It used to sit after the credits,
   // below everything else, which is exactly why it went unnoticed.
@@ -641,6 +650,107 @@ export async function mountExplorer(recipe, root, opts = {}) {
   return { globe, layers, series, velocities, setTime, render: scheduleRender, recipe };
 }
 
+/* ---- click-to-trace ------------------------------------------------------- */
+
+function fmtLonLat(lon, lat) {
+  const ns = lat >= 0 ? 'N' : 'S';
+  const ew = lon >= 0 ? 'E' : 'W';
+  return `${Math.abs(lat).toFixed(1)}°${ns} ${Math.abs(lon).toFixed(1)}°${ew}`;
+}
+
+/**
+ * The tracer's control and readout. While armed, a click (not a drag) on the globe
+ * picks a point at the current time and traces it to the present. The pick lives in
+ * `tracerState`, outside this mount, so a reconstruction-model switch re-traces the
+ * same click under the new model.
+ */
+function buildTracerPanel(layer, spec, stage, globe, getTime, render, modelLabel) {
+  const wrap = el('div', 'dtm-legend-group dtm-tracer');
+  const head = el('div', 'dtm-legend-grouphead');
+  head.append(el('h3', null, escapeHtml(spec.label ?? 'Trace a point')));
+  const arm = el('button', 'dtm-legend-all', tracerState.armed ? 'on' : 'off');
+  arm.title = 'When on, click the map to trace that point forward to the present';
+  const clear = el('button', 'dtm-legend-all', 'clear');
+  head.append(arm, clear);
+  wrap.append(head);
+  const hint = el('p', 'dtm-tracer-hint',
+    'Turn on, then click the map to carry a point forward on the plates.');
+  const out = el('div', 'dtm-tracer-out');
+  wrap.append(hint, out);
+
+  function setArmed(on) {
+    tracerState.armed = on;
+    arm.textContent = on ? 'on' : 'off';
+    arm.classList.toggle('is-on', on);
+    stage.classList.toggle('is-tracing', on);
+  }
+  setArmed(tracerState.armed);
+  arm.addEventListener('click', () => setArmed(!tracerState.armed));
+  clear.addEventListener('click', () => {
+    tracerState.pick = null;
+    layer.overlay.result = null;
+    out.innerHTML = '';
+    hint.style.display = '';
+    render();
+  });
+
+  function report(r) {
+    const s = r.start;
+    const lines = [`<b>Picked</b> ${fmtLonLat(s.lon, s.lat)} at ${s.time} Ma`
+      + (s.plate ? `, plate ${s.plate}` : '')];
+    if (r.error) {
+      lines.push(escapeHtml(r.error));
+    } else {
+      const consumed = r.events.filter((e) => e.kind === 'consumed');
+      consumed.forEach((e, i) => {
+        lines.push(`<b>${e.time} Ma</b>: ${i ? 'then ' : ''}reached a subduction zone at `
+          + `${fmtLonLat(e.lon, e.lat)} (plate ${e.from} meets ${e.to}, `
+          + `${e.rate.toFixed(1)} cm/yr): subducted, or accreted to plate ${e.to}.`);
+      });
+      const reorg = r.events.filter((e) => e.kind === 'reorganised');
+      if (reorg.length) {
+        const e = reorg[0];
+        lines.push(`${reorg.length} plate boundary reorganisation`
+          + `${reorg.length > 1 ? 's' : ''} (first ${e.time} Ma, plate ${e.from} to ${e.to}): `
+          + 'pygplates would stop tracking here; the point carries on.');
+      }
+      const n = r.events.filter((e) => e.kind === 'transfer').length;
+      if (n) lines.push(`${n} transfer${n > 1 ? 's' : ''} between plates moving alike`);
+      lines.push(`<b>${consumed.length ? 'Accretion site now' : 'Present day'}</b> `
+        + `${fmtLonLat(r.end.lon, r.end.lat)}, plate ${r.end.plate}`);
+    }
+    if (modelLabel) lines.push(`<span class="dtm-tracer-model">${escapeHtml(modelLabel)}</span>`);
+    out.innerHTML = lines.map((l) => `<p>${l}</p>`).join('');
+    hint.style.display = 'none';
+  }
+
+  async function run(pick) {
+    out.innerHTML = '<p>tracing…</p>';
+    const r = await layer.tracer.trace(pick.lon, pick.lat, pick.time);
+    layer.overlay.result = r;
+    layer.overlay.setTime(getTime());
+    report(r);
+    render();
+  }
+
+  let down = null;
+  stage.addEventListener('pointerdown', (e) => { down = [e.clientX, e.clientY]; });
+  stage.addEventListener('pointerup', (e) => {
+    if (!tracerState.armed || !down) return;
+    const moved = Math.hypot(e.clientX - down[0], e.clientY - down[1]);
+    down = null;
+    if (moved > 4) return;
+    const rect = globe.overlayCanvas.getBoundingClientRect();
+    const ll = screenToLonLat(globe, e.clientX - rect.left, e.clientY - rect.top);
+    if (!ll) return;
+    tracerState.pick = { lon: ll[0], lat: ll[1], time: getTime() };
+    run(tracerState.pick);
+  });
+
+  if (tracerState.pick) run(tracerState.pick);
+  return wrap;
+}
+
 /* ---- theme -> CSS --------------------------------------------------------- */
 
 function applyThemeVars(root, theme, pen) {
@@ -696,6 +806,21 @@ async function loadLayer(spec, ctx) {
 
     case 'velocities':
       return VelocityField.load(spec.url, velocityStyle(theme));
+
+    case 'tracer': {
+      // Data for the click-to-trace tool; it draws the current trace as an overlay.
+      const tracer = await TopologyTracer.load(spec.url);
+      const overlay = new TraceOverlay({
+        colour: resolve(spec.colour ?? '#ffffff'),
+        accretedColour: resolve(spec.accretedColour ?? '#ff6b4a'),
+      });
+      return {
+        tracer,
+        overlay,
+        draw: (c, projector) => overlay.draw(c, projector),
+        setTime: (t) => overlay.setTime(t),
+      };
+    }
 
     case 'points': {
       const inks = ctx.inks;

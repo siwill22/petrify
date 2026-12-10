@@ -60,6 +60,7 @@ export async function mountReconstructionSwitcher(recipe, root) {
       ...recipe,
       camera: { ...recipe.camera, lon, lat, zoom },
       time: { ...recipe.time, initial: age },
+      credit: { ...recipe.credit, model: next.id, modelLabel: next.label ?? next.id },
       layers: recipe.layers.map((layer) => {
         const url = next.layerUrls[layer.id ?? layer.kind];
         // A layer this model has no export for (should not happen for any layer

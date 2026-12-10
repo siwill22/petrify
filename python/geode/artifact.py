@@ -159,7 +159,10 @@ def export(view, out_dir, quiet=False, cache=None, overwrite=True):
                 src = builder.polygons(which=spec["which"], tolerance=spec["tolerance"],
                                        model_name=model_name)
                 name = "{}.json".format(spec["which"])
-                _copy(os.path.join(src, name), os.path.join(model_dir, name))
+                found = next(os.path.join(src, n) for n in
+                             (name, "continents.json", "coastlines.json", "static.json")
+                             if os.path.exists(os.path.join(src, n)))
+                _copy(found, os.path.join(model_dir, name))
                 out["url"] = _model_url(model_name, name)
                 layer_urls[spec["id"]] = out["url"]
 
@@ -176,6 +179,12 @@ def export(view, out_dir, quiet=False, cache=None, overwrite=True):
                       os.path.join(model_dir, "velocities.json"))
                 out["url"] = _model_url(model_name, "velocities.json")
                 layer_urls["velocities"] = out["url"]
+
+            elif kind == "tracer":
+                src = builder.tracer(resolution=spec["resolution"], model_name=model_name)
+                _copy(src, os.path.join(model_dir, "tracer"))
+                out["url"] = _model_url(model_name, "tracer/manifest.json")
+                layer_urls["tracer"] = out["url"]
 
             elif kind == "raster":
                 # Not reconstructed: one series serves every model.
@@ -224,6 +233,10 @@ def export(view, out_dir, quiet=False, cache=None, overwrite=True):
                     trail = dict(out, id=trail_id, url=_model_url(model_name, trail_name),
                                  lifespan="always", connectLive=True, connectBy="segment",
                                  legend=False)
+                    if "styleJs" not in out:
+                        # A trail is a line; without a style module to tell its vertices
+                        # apart, the moving symbol's marker at every row hides it.
+                        trail["symbol"] = "none"
                     layer_urls[trail_id] = trail["url"]
                     if primary:
                         layers.append(trail)

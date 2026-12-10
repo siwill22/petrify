@@ -108,10 +108,42 @@ class Builder:
         self.cache.finish(key, params)
         return out
 
+    # -- tracer ----------------------------------------------------------------
+
+    def tracer(self, resolution=0.25, model_name=None):
+        """Plate-id grids and rotations for tracing clicked points forward."""
+        model_name = model_name or self.view.reconstruction
+        params = dict(self._base(model_name), resolution=resolution, format=2)
+        key = key_for("tracer", params)
+        if self.cache.hit(key):
+            self.log("  tracer: cached")
+            return self.cache.path(key)
+        self.log("  tracer: building plate-id grids at {} deg".format(resolution))
+        out = self.cache.begin(key)
+        from petrify.tracer import export_tracer
+        export_tracer(self.model_for(model_name), model_name,
+                      range(self.view.start, self.view.end + 1, self.view.step), out,
+                      anchor_plate=self.view.anchor_plates.get(model_name, 0),
+                      resolution=resolution, quiet=self.quiet)
+        self.cache.finish(key, params)
+        return out
+
     # -- polygons ------------------------------------------------------------
 
     def polygons(self, which="continents", tolerance=0.02, model_name=None):
         model_name = model_name or self.view.reconstruction
+        # A model without the requested set (Muller2016 ships coastlines but no
+        # continent polygons; Muller2022 the reverse) falls back to its own other set,
+        # never to another model's.
+        attr = {"continents": "continent_polygons", "coastlines": "coastlines",
+                "static": "static_polygons"}
+        if not getattr(self.model_for(model_name), attr.get(which, which), None):
+            for alt in ("continents", "coastlines", "static"):
+                if getattr(self.model_for(model_name), attr[alt], None):
+                    self.log("  {}: {} has no {}, using its {}".format(
+                        which, model_name, which, alt))
+                    which = alt
+                    break
         params = dict(self._base(model_name), which=which, tolerance=tolerance)
         key = key_for("polygons", params)
 
@@ -139,7 +171,7 @@ class Builder:
         upstream and this correctly misses; change a colour and it correctly hits.
         """
         model_name = model_name or self.view.reconstruction
-        frame = spec["_frame"]
+        frame = (spec.get("_frames_by_model") or {}).get(model_name, spec["_frame"])
         fields = spec["_fields"]
         plate_id_field = spec.get("_plate_id_field")
         if isinstance(plate_id_field, dict):

@@ -32,6 +32,8 @@ MODEL_CREDITS = {
     "Muller2019": "Müller et al. (2019)",
     "Muller2022": "Müller et al. (2022)",
     "Matthews2016": "Matthews et al. (2016)",
+    "Muller2016": "Müller et al. (2016)",
+    "Muller2025": "Müller et al. (2025)",
     "Cao2024": "Cao et al. (2024)",
     "Scotese2016": "Scotese & Wright (2018)",
     "Seton2012": "Seton et al. (2012)",
@@ -337,6 +339,22 @@ class View:
         self._record("boundaries", tessellate=_unless(tessellate, 0.5))
         return self
 
+    def tracer(self, resolution=0.25, label="Trace a point"):
+        """Click a point at any time and carry it forward to the present on the resolved
+        plates, step by step (petrify.tracer, js/tracer.js).
+
+        Where the point is carried into a convergent boundary -- the jump in velocity
+        to the next plate exceeds pygplates' DefaultDeactivatePoints threshold near
+        that plate's edge -- the page reports the time and place, then follows the
+        site on the upper plate to the present: where accreted material would be now.
+        `resolution` is the plate-id grid spacing in degrees.
+        """
+        self._layers.append({"kind": "tracer", "id": "tracer", "resolution": resolution,
+                             "label": label})
+        self._record("tracer", resolution=_unless(resolution, 0.25),
+                     label=_unless(label, "Trace a point"))
+        return self
+
     def velocities(self, healpix_n=8, delta_time=1.0, scale_bar=True,
                    label="Plate velocity"):
         """Plate velocity arrows on a fixed HEALPix sampling grid.
@@ -406,7 +424,7 @@ class View:
                style_js=None, caption=None, source=None, doi=None,
                legend_title=None, track=None, time=None, trail=False, name=None,
                positions=None, key=None, plate_id=None, symbol=None,
-               star_points=None):
+               star_points=None, connect_by=None, connect_width=1.5):
         """Put a DataFrame of located, dated things on the globe.
 
         `age`, `lon`, `lat`, `group` and everything in `hover` are COLUMN NAMES. The
@@ -481,6 +499,14 @@ class View:
         Pages whose symbols are genuinely bespoke -- pie glyphs, say -- belong there
         rather than in a Display Rule nobody else could use.
 
+        `connect_by` joins the live points sharing a value of that column into one
+        line, in row order (sort the frame first); `connect_width` is its pen width.
+        For predicted hotspot tracks, say: one line per hotspot and plate.
+
+        `df` may be `{model_name: DataFrame}` (same columns, any rows) for data the
+        caller computed separately under each model -- a predicted hotspot track, say,
+        whose plates and flanks differ between models.
+
         `track` switches to things whose position at each time is already known and
         is not carried by any plate -- a pole, a hotspot. Each row is one track at one
         `time` (Ma), with lon/lat already in the reconstruction frame; nothing is
@@ -505,6 +531,19 @@ class View:
         else:
             window_before = float(window) if window is not None else None
             window_after = 0.0
+        frames_by_model = None
+        if isinstance(df, dict):
+            # Data computed separately for each model (its own rows, plates and
+            # positions): one frame per model, all with the same columns.
+            missing = [m for m in self.reconstructions if m not in df]
+            if missing:
+                raise KeyError("df dict has no frame for model(s) {}".format(
+                    ", ".join(missing)))
+            frames_by_model = dict(df)
+            df = frames_by_model[self.reconstruction]
+            for m, f in frames_by_model.items():
+                if set(f.columns) != set(df.columns):
+                    raise ValueError("frame for {} has different columns".format(m))
         columns = set(df.columns)
 
         def need(col, what):
@@ -578,7 +617,7 @@ class View:
         hover_spec, hover_cols = _hover_spec(hover, columns, age_column=age or time)
         extra = []
         for col in ([track] if track else []) + ([group] if group else []) \
-                + list(hover_cols) \
+                + ([connect_by] if connect_by else []) + list(hover_cols) \
                 + ([label] if label else []) + ([footer] if footer else []):
             if col and col not in extra:
                 need(col, "points")
@@ -597,30 +636,38 @@ class View:
         # first. Otherwise the rename produces two columns sharing one name, and
         # every later `row[lon_field]` lookup in points_from_dataframe returns a
         # Series, not a scalar: silently wrong at best, a bare TypeError at worst.
-        prepared = df
         renames = {lon: "Longitude", lat: "Latitude"} if supplied is None else {}
         if age is not None or time is not None:
             renames[age or time] = "Age"
-        collisions = [target for src, target in renames.items()
-                     if src != target and target in prepared.columns]
-        if collisions:
-            prepared = prepared.drop(columns=collisions)
-        prepared = prepared.rename(columns=renames)
 
+        def prepare(frame):
+            collisions = [target for src, target in renames.items()
+                          if src != target and target in frame.columns]
+            if collisions:
+                frame = frame.drop(columns=collisions)
+            frame = frame.rename(columns=renames)
+            if lifespan == "range" and window is not None:
+                # `from`/`to` are what the renderer's `range` lifespan actually reads
+                # (points.js: `to <= time <= from`) -- carried through as ordinary
+                # named fields, same mechanism as `hover`/`group`, just under the two
+                # literal keys the renderer already knows.
+                frame = frame.copy()
+                frame["_geode_range_from"] = frame["Age"] + window_before
+                frame["_geode_range_to"] = frame["Age"] - window_after
+            return frame
+
+        prepared = prepare(df)
+        prepared_by_model = ({m: prepare(f) for m, f in frames_by_model.items()}
+                             if frames_by_model else None)
         if lifespan == "range" and window is not None:
-            # `from`/`to` are what the renderer's `range` lifespan actually reads
-            # (points.js: `to <= time <= from`) -- carried through as ordinary named
-            # fields, same mechanism as `hover`/`group`, just under the two literal
-            # keys the renderer already knows. No petrify change needed below this.
-            prepared = prepared.copy()
-            prepared["_geode_range_from"] = prepared["Age"] + window_before
-            prepared["_geode_range_to"] = prepared["Age"] - window_after
             fields = fields + [("from", "_geode_range_from"), ("to", "_geode_range_to")]
 
         categories = None
         if group is not None:
             gkey = payload_key(group)
-            seen = [g for g in prepared[group].dropna().unique()]
+            seen = list(dict.fromkeys(
+                g for f in (prepared_by_model or {None: prepared}).values()
+                for g in f[group].dropna().unique()))
             categories = {str(g): {"label": (labels or {}).get(g, str(g))}
                           for g in seen}
             # PointLayer groups on `type`, so the group column is carried under that
@@ -648,6 +695,7 @@ class View:
             "_trail": bool(trail),
             "_plate_id_field": plate_id,
             "_model_positions": model_positions,
+            "_frames_by_model": prepared_by_model,
             "_meta": {k: v for k, v in
                       {"source": source, "doi": doi, "caption": caption}.items()
                       if v},
@@ -661,6 +709,12 @@ class View:
             spec["starPoints"] = star_points
         if keyline_width is not None:
             spec["keylineWidth"] = keyline_width
+        if connect_by:
+            # One line per distinct value, through the live points in row order: sort
+            # the frame by (connect_by, age) for a track drawn oldest to youngest.
+            spec["connectLive"] = True
+            spec["connectBy"] = "type" if connect_by == group else payload_key(connect_by)
+            spec["connectWidth"] = connect_width
         if style_js:
             spec["styleJs"] = os.path.basename(style_js)
             spec["_style_js_path"] = os.path.abspath(style_js)
