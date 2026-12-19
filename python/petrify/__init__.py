@@ -56,4 +56,4 @@ __all__ = [
     "verify_equal_area",
 ]
 
-__version__ = "0.13.0"
+__version__ = "0.18.0"

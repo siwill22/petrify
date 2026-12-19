@@ -4,9 +4,14 @@ Every entry says why, not just what — see `docs/adr/0001` for why that
 matters here: a consumer (often an agent session with no other context)
 decides whether to update by reading this file, not by reading the diff.
 
-## Unreleased
+## v0.18.0
 
-### Hotspot viewer branch (`hotspot-viewer`)
+Three branches that consumers had been pinning by tip (`geode-tracks`,
+`llsvp-viewer-additions`, `hotspot-viewer`) plus the raster and supplied-position work
+of PR #12, released together so that viewers can build against a tag. Nothing changes
+for a single-model page.
+
+### Multi-model views, per-model layers and the click-to-trace tool
 
 `geode-tracks` and `llsvp-viewer-additions` merged, plus what a four-model hotspot
 viewer needed (first consumer: GeodeViewers/Hotspots). Nothing changes for a
