@@ -19,8 +19,9 @@ from .aggregate import (
     verify_equal_area,
 )
 from .boundaries import build_frame
-from .export import export_points, export_polygons, export_series, load_model
-from .points import build_points, points_from_dataframe, rotation_block, supplied_trajectory
+from .export import export_points, export_polygons, export_series, export_tracks, load_model
+from .points import (build_points, build_track_trail, build_tracks, points_from_dataframe,
+                     rotation_block, supplied_trajectory)
 from .polygons import build_polygons
 from .raster import export_raster
 from .timeseries import boundary_length_series, by_boundary_type, length_series
@@ -34,6 +35,8 @@ __all__ = [
     "build_latitude",
     "build_frame",
     "build_points",
+    "build_track_trail",
+    "build_tracks",
     "build_velocities",
     "build_polygons",
     "by_boundary_type",
@@ -42,6 +45,7 @@ __all__ = [
     "export_polygons",
     "export_raster",
     "export_series",
+    "export_tracks",
     "healpix_domain",
     "length_series",
     "load_model",

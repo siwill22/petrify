@@ -86,3 +86,10 @@ def test_view_exports_supplied_points_and_a_raster(seamounts, tracks, tmp_path):
     script = (tmp_path / "provenance" / "view_script.py").read_text()
     assert "v.raster(fertility, 'Fertility'" in script
     assert "positions=tracks" in script
+
+
+def test_track_and_positions_together_are_refused(tracks):
+    # Both supply positions; whichever won would silently discard the other's.
+    with pytest.raises(ValueError, match="use one"):
+        geode.globe().points(tracks, track="sid", time="time",
+                             positions=tracks, key="sid")

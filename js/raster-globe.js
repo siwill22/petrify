@@ -27,10 +27,12 @@
  * which the vendored PolygonLayer already treats as "behaves like a
  * polyline", i.e. still fills, just without horizon-specific culling. A ring
  * or line that straddles the antimeridian relative to the current central
- * meridian is a SEPARATE problem from the horizon -- see
- * ./robinson.js's `meridianCrossing()`/`wrapLonDelta()`, which a page's own
- * overlay code is expected to use for anything long/large enough to actually
- * cross it; `projectDelta()` below is that seam handling's other half.)
+ * meridian is a SEPARATE problem from the horizon: `projector` exposes
+ * `mapHalfWidth`/`centreLon`/`projectDelta()` for exactly this, which
+ * `polygons.js` uses together with `robinsonSeams.js` to split a seam-crossing
+ * ring into fillable pieces itself -- not a page's own responsibility any more,
+ * see `Geode/docs/plans/llsvp-viewer.md` for why this moved here instead of
+ * staying a per-page workaround.)
  */
 
 import {
@@ -558,6 +560,12 @@ export class RasterGlobe {
           if (globe.projection !== 'robinson') return undefined;
           return globe._seamRobinson().mapHalfWidth;
         },
+        // centreLon/projectDelta let polygons.js split a seam-crossing ring into
+        // fillable pieces (robinsonSeams.js); undefined outside Robinson.
+        get centreLon() {
+          return globe.projection === 'robinson' ? (globe.state.lon ?? 0) : undefined;
+        },
+        projectDelta: (dLon, lat) => globe.projectDelta(dLon, lat),
       };
     }
     return this._projector;

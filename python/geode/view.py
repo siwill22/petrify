@@ -32,10 +32,13 @@ MODEL_CREDITS = {
     "Muller2019": "Müller et al. (2019)",
     "Muller2022": "Müller et al. (2022)",
     "Matthews2016": "Matthews et al. (2016)",
+    "Muller2016": "Müller et al. (2016)",
+    "Muller2025": "Müller et al. (2025)",
     "Cao2024": "Cao et al. (2024)",
     "Scotese2016": "Scotese & Wright (2018)",
     "Seton2012": "Seton et al. (2012)",
     "Zahirovic2022": "Zahirovic et al. (2022)",
+    "TorsvikCocks2017": "Torsvik & Cocks (2017)",
 }
 
 
@@ -135,9 +138,28 @@ class View:
     def __init__(self, reconstruction="Merdith2021", times=(0, 250, 1),
                  projection="orthographic", centre=(0, 0), zoom=1.0,
                  start_time=None, title=None, subtitle=None, ocean=True,
-                 projections=None):
+                 projections=None, anchor_plate=0, anchor_plates=None,
+                 partition_polygons=None):
         start, end, step = times
-        self.reconstruction = reconstruction
+        # A single model, unchanged, or a list of models sharing one view -- the
+        # live reconstruction-model toggle a page can offer (see `explorer.js`'s
+        # model-switch panel). `self.reconstruction` stays the first/primary model
+        # so every existing single-model read site (Builder.model, MODEL_CREDITS,
+        # recipe["credit"], script.py) needs no changes at all.
+        self.reconstructions = ([reconstruction] if isinstance(reconstruction, str)
+                                else list(reconstruction))
+        self.reconstruction = self.reconstructions[0]
+        # Per-model overrides, keyed by reconstruction name. `anchor_plate` is the
+        # single-model shorthand (applies to the primary model only, unless the
+        # caller names it again in `anchor_plates`); petrify's own export functions
+        # already take an `anchor_plate` parameter -- this just finally exposes it
+        # above Builder, which always used the implicit default 0 before.
+        self.anchor_plates = dict(anchor_plates or {})
+        self.anchor_plates.setdefault(self.reconstruction, anchor_plate)
+        # Point-in-polygon partitioning source per model: 'static' (default) or
+        # 'continents', for a model (e.g. Muller2022) whose ReconstructionModel has
+        # continent polygons but no static polygons.
+        self.partition_polygons = dict(partition_polygons or {})
         self.start = int(start)
         self.end = int(end)
         self.step = int(step)
@@ -154,13 +176,14 @@ class View:
         # legible band of whatever is currently active.
         self.start_time = (float(start_time) if start_time is not None
                            else round(self.start + (self.end - self.start) * 0.3))
-        self.title = title or "{} reconstruction".format(reconstruction)
+        self.title = title or "{} reconstruction".format(self.reconstruction)
         self.subtitle = subtitle
         self.theme_id = DEFAULT_THEME
         self.caption_text = None
         self.play_rate = None
 
         self._layers = []
+        self._background = None
         self._charts = []
         self._distance_heatmap = None
         self._log = []
@@ -170,7 +193,14 @@ class View:
         self._notebook_steps = None
         self._notebook_figures = None
 
-        self._record("globe", reconstruction=reconstruction,
+        self._record("globe",
+                     reconstruction=(self.reconstruction if len(self.reconstructions) == 1
+                                     else self.reconstructions),
+                     anchor_plate=(_unless(self.anchor_plates.get(self.reconstruction, 0), 0)
+                                   if len(self.reconstructions) == 1 else None),
+                     anchor_plates=(self.anchor_plates
+                                    if len(self.reconstructions) > 1 else None),
+                     partition_polygons=self.partition_polygons or None,
                      times=(self.start, self.end, self.step),
                      projection=_unless(projection, "orthographic"),
                      centre=_unless(self.centre, (0, 0)),
@@ -246,6 +276,43 @@ class View:
 
     # -- the standard layers ------------------------------------------------
 
+    def background(self, image, label=None, legend_title=None, source=None,
+                   doi=None, caption=None):
+        """A static raster painted under every other layer, never reconstructed.
+
+        Unlike `.points()`/`.boundaries()`, nothing here is derived from a
+        DataFrame or run through pygplates -- `image` is a path to a pre-rendered,
+        already colour-mapped PNG. This verb does no numeric colour-mapping of its
+        own: bake whatever colour ramp the raster needs into the image itself
+        before calling this (a `Variable`'s ramp is a scientific decision a Theme
+        must never touch -- the same rule that keeps a scientific colormap outside
+        `.theme()`'s reach applies here).
+
+        Replaces the default ocean disc rather than sitting alongside it -- both
+        are answers to the same "what gives the globe a body" question, and a
+        raster big enough to cover the sphere makes the flat fallback pointless
+        underneath it.
+        """
+        self._layers = [lyr for lyr in self._layers if lyr["kind"] != "ocean"]
+        self._background = {
+            "kind": "raster",
+            "_image_path": os.path.abspath(image),
+            "label": label,
+            "legend": {"title": legend_title} if legend_title else None,
+            # Not `_meta`: unlike `.points()`, there is no petrify export call here
+            # to consume an underscore-prefixed key before `_public()` strips it --
+            # these have to survive as ordinary fields to reach `recipe["background"]`
+            # at all.
+            "source": source,
+            "doi": doi,
+            "caption": caption,
+        }
+        self._background = {k: v for k, v in self._background.items() if v is not None}
+        self._record("background", image=image, label=label,
+                     legend_title=legend_title, source=source, doi=doi,
+                     caption=caption)
+        return self
+
     def continents(self, which="continents", tolerance=0.02, alpha=0.62,
                    line_width=0.7):
         """Reconstructed continent polygons.
@@ -253,7 +320,7 @@ class View:
         `tolerance` is a simplification in degrees; the default is about one device
         pixel at 4x zoom on a globe of this size, so the saving is invisible.
         """
-        self._layers.append({"kind": "continents", "which": which,
+        self._layers.append({"kind": "continents", "id": which, "which": which,
                              "tolerance": tolerance, "fillAlpha": alpha,
                              "lineWidth": line_width})
         self._record("continents", which=_unless(which, "continents"),
@@ -270,6 +337,22 @@ class View:
         self._layers.append({"kind": "boundaries", "tessellate": tessellate,
                              "legend": legend})
         self._record("boundaries", tessellate=_unless(tessellate, 0.5))
+        return self
+
+    def tracer(self, resolution=0.25, label="Trace a point"):
+        """Click a point at any time and carry it forward to the present on the resolved
+        plates, step by step (petrify.tracer, js/tracer.js).
+
+        Where the point is carried into a convergent boundary -- the jump in velocity
+        to the next plate exceeds pygplates' DefaultDeactivatePoints threshold near
+        that plate's edge -- the page reports the time and place, then follows the
+        site on the upper plate to the present: where accreted material would be now.
+        `resolution` is the plate-id grid spacing in degrees.
+        """
+        self._layers.append({"kind": "tracer", "id": "tracer", "resolution": resolution,
+                             "label": label})
+        self._record("tracer", resolution=_unless(resolution, 0.25),
+                     label=_unless(label, "Trace a point"))
         return self
 
     def velocities(self, healpix_n=8, delta_time=1.0, scale_bar=True,
@@ -336,10 +419,12 @@ class View:
     # -- the main verb ------------------------------------------------------
 
     def points(self, df, age=None, lon=None, lat=None, group=None, labels=None,
-               colours=None, lifespan="since", highlight=None, size=3.4,
-               keyline_alpha=0.55, hover=(), label=None, footer=None,
+               colours=None, lifespan="since", window=None, highlight=None, size=3.4,
+               keyline_alpha=0.55, keyline_width=None, hover=(), label=None, footer=None,
                style_js=None, caption=None, source=None, doi=None,
-               legend_title=None, name=None, positions=None, key=None):
+               legend_title=None, track=None, time=None, trail=False, name=None,
+               positions=None, key=None, plate_id=None, symbol=None,
+               star_points=None, connect_by=None, connect_width=1.5):
         """Put a DataFrame of located, dated things on the globe.
 
         `age`, `lon`, `lat`, `group` and everything in `hover` are COLUMN NAMES. The
@@ -357,11 +442,108 @@ class View:
         of column -> label, or column -> {label, unit, error, errorUnit} where a
         measurement and its uncertainty belong on one line.
 
+        `window`, with `lifespan="range"`, is a Myr width around `age` that a point
+        stays visible. A single number is Myr *before* `age` only -- e.g. a preview
+        marker that should appear only in the run-up to some later event, not
+        persist after it (that is what `lifespan="since"` is for). A `(before,
+        after)` pair instead brackets `age` on both sides -- e.g. a brief, symmetric
+        pulse for the event itself, visible from `age + before` to `age - after`.
+        Internally this is `from = age + before, to = age - after` (a bare number
+        means `after = 0`), the `from`/`to` pair the renderer's `range` lifespan
+        already reads -- computed here from the single `age` column already being
+        carried, so the caller never has to add their own `from`/`to` columns. A
+        global width, not per-row: if a dataset already encodes its own per-feature
+        window (e.g. a `valid_time` range baked into a source file), derive one
+        `age` column from it (its midpoint, usually) before calling this, rather
+        than trying to carry that per-row width through.
+
+        `plate_id`, a column name, trusts an existing plate assignment instead of
+        the default (point-in-polygon testing against the Reconstruction Model's
+        static polygons). Some compilations ship a plate id reflecting real domain
+        knowledge partitioning cannot recover -- oceanic crust especially, which a
+        model's static polygons may not cover at all, silently pinning such a point
+        at its present-day position forever. Only rows where this column is
+        non-null are overridden; everything else still gets a plate id from
+        partitioning as usual. An explicit `0` is itself a real override -- the
+        anchor plate, i.e. "hold this point at its literal position forever" -- not
+        a way of saying "no override", which is what a null/NaN cell means instead.
+        That is how a marker fixed in the absolute/mantle frame (never reconstructed
+        by any plate motion) is asked for: a constant plate-id column of zeros.
+
+        On a view built on more than one reconstruction model, `plate_id` may
+        instead be `{model_name: column_or_None}` -- a compilation's plate ids are
+        usually native to the one model they were built/QA'd against, and applying
+        them under a DIFFERENT model's rotation file is wrong, not just imprecise
+        (one model's plate numbering fed to another model's Euler poles). Name only
+        the model(s) the column is valid for; any other model in the view falls back
+        to ordinary partitioning, exactly as if `plate_id` had been left `None` for
+        it. A plain column name (today's behaviour) still applies to every model.
+
+        `lon`/`lat` may likewise be `{model_name: column}` dicts (both, naming every
+        model in the view) -- for positions that are themselves model-dependent,
+        e.g. an eruption-age paleoposition held fixed in the mantle frame, which each
+        model places differently.
+
+        `symbol` is the whole layer's marker shape (`'circle'` the default,
+        `'square'`, `'diamond'`, `'triangle'`, `'triangle-down'`, `'hexagon'`,
+        `'cross'`, `'star'`) -- a per-layer choice, not per-category; a page
+        needing different shapes per group is exactly what `style_js` is for.
+        `star_points` is `symbol='star'`'s own point count (default 5); ignored
+        for every other symbol. `keyline_width`, like `keyline_alpha`, is a
+        layer-wide pen weight for the outline every symbol is stroked with
+        (default 0.6) -- thicker for a mark that needs to read as bold, not
+        just brightly coloured.
+
         `style_js` is the escape hatch, and a supported path rather than a failure:
         a JS module whose default export is `(point, category, api) => {fill, ...}`.
         Pages whose symbols are genuinely bespoke -- pie glyphs, say -- belong there
         rather than in a Display Rule nobody else could use.
+
+        `connect_by` joins the live points sharing a value of that column into one
+        line, in row order (sort the frame first); `connect_width` is its pen width.
+        For predicted hotspot tracks, say: one line per hotspot and plate.
+
+        `df` may be `{model_name: DataFrame}` (same columns, any rows) for data the
+        caller computed separately under each model -- a predicted hotspot track, say,
+        whose plates and flanks differ between models.
+
+        `track` switches to things whose position at each time is already known and
+        is not carried by any plate -- a pole, a hotspot. Each row is one track at one
+        `time` (Ma), with lon/lat already in the reconstruction frame; nothing is
+        reconstructed. One symbol per track moves between its rows. `trail=True` also
+        draws each track's whole path as a line, through every row, broken wherever a
+        row has no position. Columns carried to the points (`group`, `hover`, ...) are
+        read from each track's first row for the moving symbol and from every row for
+        the trail, whose vertices also carry their time as `age`.
         """
+        if window is not None and lifespan != "range":
+            raise ValueError(
+                "window= only means something with lifespan='range' "
+                "(got lifespan={!r})".format(lifespan))
+        if lifespan == "range" and window is not None and age is None:
+            raise KeyError("window= needs an age= column to measure the range from")
+        if isinstance(window, (tuple, list)):
+            if len(window) != 2:
+                raise ValueError(
+                    "window=(before, after) needs exactly two values, got {!r}".format(
+                        window))
+            window_before, window_after = float(window[0]), float(window[1])
+        else:
+            window_before = float(window) if window is not None else None
+            window_after = 0.0
+        frames_by_model = None
+        if isinstance(df, dict):
+            # Data computed separately for each model (its own rows, plates and
+            # positions): one frame per model, all with the same columns.
+            missing = [m for m in self.reconstructions if m not in df]
+            if missing:
+                raise KeyError("df dict has no frame for model(s) {}".format(
+                    ", ".join(missing)))
+            frames_by_model = dict(df)
+            df = frames_by_model[self.reconstruction]
+            for m, f in frames_by_model.items():
+                if set(f.columns) != set(df.columns):
+                    raise ValueError("frame for {} has different columns".format(m))
         columns = set(df.columns)
 
         def need(col, what):
@@ -371,6 +553,32 @@ class View:
 
         if age is not None:
             need(age, "age")
+        model_positions = None
+        if isinstance(lon, dict) or isinstance(lat, dict):
+            if not (isinstance(lon, dict) and isinstance(lat, dict)) \
+                    or set(lon) != set(lat):
+                raise ValueError("lon= and lat= must both be {model: column} dicts "
+                                 "with the same models, or both plain column names")
+            missing = [m for m in self.reconstructions if m not in lon]
+            if missing:
+                raise KeyError("lon=/lat= name no column for model(s) {}".format(
+                    ", ".join(missing)))
+            for m in lon:
+                need(lon[m], "longitude ({})".format(m))
+                need(lat[m], "latitude ({})".format(m))
+            model_positions = {m: (lon[m], lat[m]) for m in lon}
+            lon, lat = model_positions[self.reconstruction]
+        if track is not None and positions is not None:
+            raise ValueError("`track` and `positions` both supply positions; use one")
+        if track is not None:
+            if age is not None:
+                raise ValueError("a track's rows are dated by `time`, not `age`")
+            if time is None:
+                raise ValueError("`track` needs `time`, the column giving each row's time")
+            need(track, "track")
+            need(time, "time")
+        elif trail or time is not None:
+            raise ValueError("`time` and `trail` need `track`")
         supplied = None
         if positions is not None:
             if key is None:
@@ -392,6 +600,12 @@ class View:
             need(lat, "latitude")
         if group is not None:
             need(group, "group")
+        if isinstance(plate_id, dict):
+            for col in plate_id.values():
+                if col is not None:
+                    need(col, "plate_id")
+        elif plate_id is not None:
+            need(plate_id, "plate_id")
 
         # The age, longitude and latitude columns are written by the exporter under
         # fixed payload keys of its own. Carrying them AGAIN as ordinary fields is
@@ -399,10 +613,11 @@ class View:
         # the caller's own column name no longer exists, so the duplicate lands as
         # null and shadows the real value. Cost one silently empty Age row in every
         # popup before the browser check caught it.
-        reserved = {age, lon, lat} - {None}
-        hover_spec, hover_cols = _hover_spec(hover, columns, age_column=age)
+        reserved = {age, time, lon, lat} - {None}
+        hover_spec, hover_cols = _hover_spec(hover, columns, age_column=age or time)
         extra = []
-        for col in ([group] if group else []) + list(hover_cols) \
+        for col in ([track] if track else []) + ([group] if group else []) \
+                + ([connect_by] if connect_by else []) + list(hover_cols) \
                 + ([label] if label else []) + ([footer] if footer else []):
             if col and col not in extra:
                 need(col, "points")
@@ -411,16 +626,48 @@ class View:
 
         fields = [(payload_key(c), c) for c in extra]
         # points_from_dataframe reads fixed 'Longitude'/'Latitude'/'Age' columns. The
-        # rename is internal; the caller's frame is untouched.
-        prepared = df.rename(columns={lon: "Longitude", lat: "Latitude"}) \
-            if supplied is None else df
-        if age is not None:
-            prepared = prepared.rename(columns={age: "Age"})
+        # rename is internal; the caller's frame is untouched (this operates on
+        # `prepared`, never `df` itself).
+        #
+        # A source frame that already carries a column under one of those THREE
+        # exact names -- distinct from the column being renamed into it, e.g. a
+        # gprm loader's own 'Longitude'/'Latitude' alongside a caller-computed
+        # 'fixed_lon'/'fixed_lat' picked via lon=/lat= instead -- must be dropped
+        # first. Otherwise the rename produces two columns sharing one name, and
+        # every later `row[lon_field]` lookup in points_from_dataframe returns a
+        # Series, not a scalar: silently wrong at best, a bare TypeError at worst.
+        renames = {lon: "Longitude", lat: "Latitude"} if supplied is None else {}
+        if age is not None or time is not None:
+            renames[age or time] = "Age"
+
+        def prepare(frame):
+            collisions = [target for src, target in renames.items()
+                          if src != target and target in frame.columns]
+            if collisions:
+                frame = frame.drop(columns=collisions)
+            frame = frame.rename(columns=renames)
+            if lifespan == "range" and window is not None:
+                # `from`/`to` are what the renderer's `range` lifespan actually reads
+                # (points.js: `to <= time <= from`) -- carried through as ordinary
+                # named fields, same mechanism as `hover`/`group`, just under the two
+                # literal keys the renderer already knows.
+                frame = frame.copy()
+                frame["_geode_range_from"] = frame["Age"] + window_before
+                frame["_geode_range_to"] = frame["Age"] - window_after
+            return frame
+
+        prepared = prepare(df)
+        prepared_by_model = ({m: prepare(f) for m, f in frames_by_model.items()}
+                             if frames_by_model else None)
+        if lifespan == "range" and window is not None:
+            fields = fields + [("from", "_geode_range_from"), ("to", "_geode_range_to")]
 
         categories = None
         if group is not None:
             gkey = payload_key(group)
-            seen = [g for g in prepared[group].dropna().unique()]
+            seen = list(dict.fromkeys(
+                g for f in (prepared_by_model or {None: prepared}).values()
+                for g in f[group].dropna().unique()))
             categories = {str(g): {"label": (labels or {}).get(g, str(g))}
                           for g in seen}
             # PointLayer groups on `type`, so the group column is carried under that
@@ -432,7 +679,9 @@ class View:
             "kind": "points",
             "id": "points{}".format(sum(1 for lyr in self._layers
                                         if lyr["kind"] == "points") or ""),
-            "lifespan": lifespan,
+            # A track's moving symbol has no age of its own; it is drawn wherever the
+            # track has a position.
+            "lifespan": "always" if track is not None else lifespan,
             "size": size,
             "keylineAlpha": keyline_alpha,
             "rule": highlight or constant(),
@@ -441,7 +690,12 @@ class View:
             "_fields": fields,
             "_categories": categories,
             "_frame": prepared,
-            "_has_age": age is not None,
+            "_has_age": age is not None or time is not None,
+            "_track": track,
+            "_trail": bool(trail),
+            "_plate_id_field": plate_id,
+            "_model_positions": model_positions,
+            "_frames_by_model": prepared_by_model,
             "_meta": {k: v for k, v in
                       {"source": source, "doi": doi, "caption": caption}.items()
                       if v},
@@ -449,6 +703,18 @@ class View:
         if supplied is not None:
             spec["_positions"] = supplied
             spec["_key"] = key
+        if symbol:
+            spec["symbol"] = symbol
+        if star_points:
+            spec["starPoints"] = star_points
+        if keyline_width is not None:
+            spec["keylineWidth"] = keyline_width
+        if connect_by:
+            # One line per distinct value, through the live points in row order: sort
+            # the frame by (connect_by, age) for a track drawn oldest to youngest.
+            spec["connectLive"] = True
+            spec["connectBy"] = "type" if connect_by == group else payload_key(connect_by)
+            spec["connectWidth"] = connect_width
         if style_js:
             spec["styleJs"] = os.path.basename(style_js)
             spec["_style_js_path"] = os.path.abspath(style_js)
@@ -467,14 +733,19 @@ class View:
                      positions=(None if supplied is None
                                 else _caller_name(positions, "positions")),
                      key=key,
-                     lon=_unless(lon, _find_column(columns, LON_NAMES, None)),
-                     lat=_unless(lat, _find_column(columns, LAT_NAMES, None)),
+                     lon=({m: p[0] for m, p in model_positions.items()} if model_positions
+                          else _unless(lon, _find_column(columns, LON_NAMES, None))),
+                     lat=({m: p[1] for m, p in model_positions.items()} if model_positions
+                          else _unless(lat, _find_column(columns, LAT_NAMES, None))),
                      group=group, labels=labels, colours=colours,
                      lifespan=None if lifespan == "since" else lifespan,
+                     window=window, plate_id=plate_id, symbol=symbol,
+                     star_points=star_points, keyline_width=keyline_width,
                      highlight=highlight, size=None if size == 3.4 else size,
                      hover=hover or None, label=label, footer=footer,
                      style_js=style_js, source=source, doi=doi, caption=caption,
-                     legend_title=legend_title)
+                     legend_title=legend_title, track=track, time=time,
+                     trail=trail or None)
         return self
 
     # -- chart --------------------------------------------------------------
