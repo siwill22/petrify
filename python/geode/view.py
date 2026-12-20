@@ -355,6 +355,116 @@ class View:
                      label=_unless(label, "Trace a point"))
         return self
 
+    def swarm(self, data, id, label, classes, ramp=None, size=1.6, legend_title=None,
+              ramp_options=None, hover=False, density=0, controls=True):
+        """Many anonymous points riding the plates along piecewise paths (js/swarm.js).
+
+        `data` is the directory `petrify.swarm.write_swarm()` wrote, or on a multi-model
+        view a dict {model name: directory}: the swarm is the caller's own computation
+        (seafloor carried from ridge to trench, say), so nothing here runs pygplates.
+        `classes` styles each class key the payload uses: a list of dicts with `key`,
+        `label`, and either `colour` or `colourBy='age'` (coloured by `ramp`, a dict of
+        `stops` (hex), `min`, `max`, `label`, and a `name` when there are options);
+        optional `hollow`, `size`, `on` (False to start hidden), `fallback` (a class to
+        draw these as while their row is off) and `hover` (the class as hover names it).
+
+        The legend carries reader controls unless `controls=False`: dot size, outline,
+        a palette choice among `ramp` and `ramp_options` (more ramp dicts), and density
+        when the payload has thinning levels (`density` is the level it opens on).
+        `hover` makes the dots hoverable: True, or a dict with `birthLabel` (the word for
+        a point's birth, 'Born' by default). The popup names the point's source when the
+        payload carries one.
+        """
+        paths = data if isinstance(data, dict) else {m: data for m in self.reconstructions}
+        missing = [m for m in self.reconstructions if m not in paths]
+        if missing:
+            raise ValueError("swarm {!r} has no data for {}".format(id, missing))
+        spec = {"kind": "swarm", "id": id, "label": label, "size": size,
+                "classes": list(classes),
+                "_paths": {m: os.path.abspath(p) for m, p in paths.items()}}
+        if ramp:
+            spec["ramp"] = dict(ramp)
+        if ramp_options:
+            spec["rampOptions"] = [dict(r) for r in ramp_options]
+        if hover:
+            spec["hover"] = dict(hover) if isinstance(hover, dict) else True
+        if density:
+            spec["density"] = int(density)
+        if not controls:
+            spec["controls"] = False
+        spec["legend"] = {"title": legend_title or label}
+        self._layers.append(spec)
+        self._record("swarm", data="<per-model swarm directories>", id=id, label=label,
+                     classes=classes, ramp=ramp, size=_unless(size, 1.6),
+                     legend_title=legend_title, ramp_options=ramp_options,
+                     hover=_unless(hover, False), density=_unless(density, 0),
+                     controls=_unless(controls, True))
+        return self
+
+    def onsets(self, df, key, swarms, lon="lon", lat="lat", onset="onset", series=None,
+               charts=None, columns=None, title="Sources", max_age=None,
+               colour="#ffb000", id="onsets"):
+        """Onsets the reader edits, in a side panel beside the map.
+
+        Each row of `df` is a named source (a hotspot, say) fixed in the mantle frame
+        (anchor plate 0) at (`lon`, `lat`), with a default onset in Ma (`onset`; blank or
+        NaN: off). The swarms named in `swarms` hide a source's points from before its
+        onset -- matched on the `key` their payload's sources carry (see
+        petrify.swarm.write_swarm) -- so the payload should hold every point a source
+        COULD have made. The panel lists every source with an on/off switch and its
+        onset, rings the sources erupting at the current time on the map, and keeps the
+        reader's edits in their browser.
+
+        `series` is a JSON file of per-source time series (or a dict {model: file})
+        shaped {"times": [...], "hotspots": {key: {name: [...], "samples": [...]}}},
+        drawn for the picked source as `charts`: a list of dicts with `title` and any of
+        `lines` ([{key, colour, label}]), `bars` ([{key, colour, label}], 0/1 series drawn
+        as a strip), `ref` (a column of `columns` drawn as a dotted line) and `samples`
+        (True: the source's dated samples, age against `km`). `columns` are extra
+        columns of `df` carried to the page (shown in the panel's description of the
+        source).
+        """
+        import math
+        items = []
+        for _, row in df.iterrows():
+            o = row[onset]
+            try:
+                o = float(o)
+            except (TypeError, ValueError):
+                o = None
+            if o is not None and not math.isfinite(o):
+                o = None
+            item = {"key": str(row[key]), "lon": float(row[lon]), "lat": float(row[lat]),
+                    "onset": None if o is None else int(round(o))}
+            if columns:
+                info = {}
+                for c in columns:
+                    v = row[c]
+                    v = v.item() if hasattr(v, "item") else v      # numpy -> python
+                    info[c] = None if isinstance(v, float) and not math.isfinite(v) else v
+                item["info"] = info
+            items.append(item)
+        spec = {"kind": "onsets", "id": id, "title": title, "items": items,
+                "swarms": list(swarms), "max": int(max_age if max_age is not None
+                                                   else self.end),
+                "colour": colour, "charts": list(charts or [])}
+        if series is not None:
+            paths = series if isinstance(series, dict) else \
+                {m: series for m in self.reconstructions}
+            missing = [m for m in self.reconstructions if m not in paths]
+            if missing:
+                raise ValueError("onsets series has no file for {}".format(missing))
+            spec["_paths"] = {m: os.path.abspath(p) for m, p in paths.items()}
+        self._layers.append(spec)
+        self._record("onsets", frame=_caller_name(df, "df"), key=key, swarms=list(swarms),
+                     lon=_unless(lon, "lon"), lat=_unless(lat, "lat"),
+                     onset=_unless(onset, "onset"),
+                     series=None if series is None else "<per-model series files>",
+                     charts=charts, columns=columns, title=_unless(title, "Sources"),
+                     max_age=max_age, colour=_unless(colour, "#ffb000"),
+                     id=_unless(id, "onsets"))
+        return self
+
     def velocities(self, healpix_n=8, delta_time=1.0, scale_bar=True,
                    label="Plate velocity"):
         """Plate velocity arrows on a fixed HEALPix sampling grid.

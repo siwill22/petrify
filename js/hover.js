@@ -19,6 +19,12 @@
  * Content is entirely the caller's business: `format(point)` returns HTML.
  */
 
+// Several layers may share one popup (a page with two hoverable layers attaches one
+// hover each). The popup belongs to whichever showed it last: a layer with nothing under
+// the pointer must not hide a popup another layer has just shown, nor unpin one it did
+// not pin -- otherwise only the last-attached layer could ever show anything.
+const owners = new WeakMap();
+
 const DEFAULTS = {
   // Below this much pointer travel, a press-and-release is a click rather than a drag.
   // Without it, letting go of a globe drag over a symbol pins a popup you did not ask for.
@@ -65,6 +71,11 @@ export function attachHover({
   let downAt = null;
   let travelled = 0;
   let shownIndex = -1;
+
+  const me = {};
+  const mine = () => owners.get(popup) === me;
+  const pinnedByOther = () => !mine() && owners.has(popup)
+    && popup.classList.contains(opts.pinnedClass);
 
   let dwellTimer = null;
   let fanAnchor = null;      // canvas position the open fan is centred on
@@ -164,11 +175,14 @@ export function attachHover({
     }, opts.spiderfyDwell);
   }
 
-  function show(hit) {
-    if (hit.index !== shownIndex) {
+  /** @param force  a click: take the popup over even if another layer has it pinned */
+  function show(hit, force = false) {
+    if (!force && pinnedByOther()) return;
+    if (!mine() || hit.index !== shownIndex) {
       popup.innerHTML = format(hit.point, hit.index);
       shownIndex = hit.index;
     }
+    owners.set(popup, me);
     popup.classList.add(opts.visibleClass);
     place(hit.x, hit.y);
   }
@@ -193,14 +207,18 @@ export function attachHover({
   }
 
   function hide() {
-    popup.classList.remove(opts.visibleClass);
     shownIndex = -1;
+    if (mine()) popup.classList.remove(opts.visibleClass);
   }
 
   function clear() {
     pinned = false;
-    popup.classList.remove(opts.pinnedClass);
-    hide();
+    if (mine()) {
+      popup.classList.remove(opts.pinnedClass);
+      popup.classList.remove(opts.visibleClass);
+      owners.delete(popup);
+    }
+    shownIndex = -1;
     closeFan();
     if (layer.highlight(null)) render();
   }
@@ -216,7 +234,8 @@ export function attachHover({
 
       considerFan(px, py, hit);
 
-      element.style.cursor = hit ? 'pointer' : '';
+      if (hit) element.style.cursor = 'pointer';
+      else if (mine() || !owners.has(popup)) element.style.cursor = '';
       if (pinned) return;                 // a pinned popup owns the panel until dismissed
 
       if (hit) {
@@ -276,10 +295,10 @@ export function attachHover({
     }
 
     // Clicking the pinned symbol again unpins it; clicking a different one moves the pin.
-    pinned = !(pinned && shownIndex === hit.index);
+    pinned = !(pinned && mine() && shownIndex === hit.index);
     popup.classList.toggle(opts.pinnedClass, pinned);
     if (layer.highlight(hit.index)) render();
-    show(hit);
+    show(hit, true);
     if (!pinned) hide();
   }
 

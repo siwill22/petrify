@@ -799,3 +799,114 @@
 .dtm-tracer-hint { margin: 2px 0 4px; font-size: 11px; opacity: 0.7; }
 .dtm-tracer-out p { margin: 3px 0; font-size: 11.5px; line-height: 1.35; }
 .dtm-tracer-model { opacity: 0.6; font-size: 10.5px; }
+
+/* A swarm's reader controls (explorer.js buildSwarmLegend): density, dot size, outline,
+   palette -- a compact two-column grid under the layer's colour bar. */
+.dtm-swarm-ramp { height: 8px; border-radius: 2px; margin: 4px 0 2px; }
+.dtm-swarm-ticks {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.68rem;
+  color: var(--dtm-ink-dim);
+}
+.dtm-swarm-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 6px;
+  flex: none;
+}
+.dtm-swarm-controls {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.25rem 0.6rem;
+  align-items: center;
+  margin: 0.45rem 0 0.35rem;
+  font-size: 0.72rem;
+  color: var(--dtm-ink-dim);
+}
+.dtm-swarm-select {
+  padding: 0.1rem 0.3rem;
+  border: 1px solid var(--dtm-rule);
+  border-radius: 4px;
+  background: var(--dtm-panel);
+  color: var(--dtm-ink);
+  font: inherit;
+  cursor: pointer;
+}
+.dtm-swarm-range { width: 100%; accent-color: var(--dtm-cool); }
+
+/* The side panel of onsets (onset-panel.js): docked right of the map, left of the legend.
+   While it is open the stage stops at its left edge, so the map is not under it. */
+.dtm-explorer.has-side .dtm-stage { right: 46.5rem; }
+.dtm-side {
+  top: 1.4rem;
+  right: 19.7rem;
+  width: 26rem;
+  max-height: calc(100vh - 2.8rem);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.dtm-side.is-folded { width: auto; }
+.dtm-side.is-folded .dtm-side-body { display: none; }
+.dtm-side-body {
+  padding: 0 0.8rem 0.8rem;
+  overflow: hidden auto;
+  font-size: 0.74rem;
+  color: var(--dtm-ink);
+}
+.dtm-side-tools { display: flex; flex-wrap: wrap; gap: 0.3rem; margin: 0.1rem 0 0.5rem; }
+.dtm-side-ring { margin-left: auto; }
+.dtm-side-table {
+  max-height: 15rem;
+  overflow: auto;
+  border: 1px solid var(--dtm-rule);
+  border-radius: 5px;
+}
+.dtm-side-table table { width: 100%; border-collapse: collapse; }
+.dtm-side-table th {
+  position: sticky;
+  top: 0;
+  background: var(--dtm-page);
+  color: var(--dtm-ink-dim);
+  font-weight: 500;
+  text-align: left;
+  padding: 0.25rem 0.35rem;
+  font-size: 0.68rem;
+}
+.dtm-side-table td { padding: 0.12rem 0.35rem; border-top: 1px solid var(--dtm-rule); }
+.dtm-side-table tr { cursor: pointer; }
+.dtm-side-table tr:hover td { background: var(--dtm-rule); }
+.dtm-side-table tr.is-picked td { background: rgba(255, 176, 0, 0.16); }
+.dtm-side-table tr.is-off .dtm-side-name { color: var(--dtm-ink-dim); }
+.dtm-side-table tr.is-edited .dtm-side-num { border-color: var(--dtm-hot, #ffb000); }
+.dtm-side-name.is-erupting::before { content: '● '; color: #ffb000; }
+.dtm-side-dim { color: var(--dtm-ink-dim); }
+.dtm-side-num {
+  width: 4rem;
+  padding: 0.05rem 0.25rem;
+  border: 1px solid var(--dtm-rule);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--dtm-ink);
+  font: inherit;
+}
+.dtm-side-num:disabled { opacity: 0.35; }
+.dtm-side-detail h3 { margin: 0.8rem 0 0.15rem; font-size: 0.95rem; }
+.dtm-side-desc { margin: 0 0 0.4rem; color: var(--dtm-ink-dim); line-height: 1.35; }
+.dtm-side-slider { display: flex; align-items: center; gap: 0.6rem; margin-bottom: 0.3rem; }
+.dtm-side-slider span { white-space: nowrap; color: var(--dtm-ink-dim); min-width: 6rem; }
+.dtm-side-slider input:disabled { opacity: 0.35; }
+.dtm-ch { margin-top: 0.45rem; }
+.dtm-ch svg { display: block; cursor: crosshair; }
+.dtm-ch-title { color: var(--dtm-ink-dim); font-size: 0.7rem; margin-bottom: 0.1rem; }
+.dtm-ch-axis { stroke: var(--dtm-ink-dim); stroke-width: 0.8; }
+.dtm-ch-tick { fill: var(--dtm-ink-dim); font-size: 9px; }
+.dtm-ch-pre { fill: var(--dtm-rule); }
+.dtm-ch-ref { stroke: var(--dtm-ink-dim); stroke-width: 1; stroke-dasharray: 1 3; }
+.dtm-ch-now { stroke: var(--dtm-ink); stroke-width: 1.2; }
+.dtm-ch-err { stroke: #6fa8ff; stroke-width: 1; }
+.dtm-ch-sample { fill: #4f8ff7; stroke: #0b1220; stroke-width: 0.6; }
+.dtm-ch-est { fill: #9aa3ad; stroke: #0b1220; stroke-width: 0.6; }
+.dtm-ch-sample.is-excl, .dtm-ch-est.is-excl { fill: none; stroke: #4f8ff7; stroke-width: 1; }
