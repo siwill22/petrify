@@ -186,6 +186,20 @@ def export(view, out_dir, quiet=False, cache=None, overwrite=True):
                 out["url"] = _model_url(model_name, "tracer/manifest.json")
                 layer_urls["tracer"] = out["url"]
 
+            elif kind == "swarm":
+                # The caller's own per-model payload (petrify.swarm.write_swarm).
+                _copy(spec["_paths"][model_name], os.path.join(model_dir, spec["id"]))
+                out["url"] = _model_url(model_name, "{}/manifest.json".format(spec["id"]))
+                layer_urls[spec["id"]] = out["url"]
+
+            elif kind == "onsets":
+                # The caller's own per-model time series for the side panel, if any.
+                if spec.get("_paths"):
+                    name = "{}.json".format(spec["id"])
+                    _copy(spec["_paths"][model_name], os.path.join(model_dir, name))
+                    out["url"] = _model_url(model_name, name)
+                    layer_urls[spec["id"]] = out["url"]
+
             elif kind == "raster":
                 # Not reconstructed: one series serves every model.
                 if not primary:

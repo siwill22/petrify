@@ -36,6 +36,12 @@ import { attachHover } from './hover.js';
 import { attachTimeSeries } from './timeseries-panel.js';
 import { attachDistanceHeatmap } from './distance-heatmap-panel.js';
 import { TopologyTracer, TraceOverlay, screenToLonLat, tracerState } from './tracer.js';
+import { SwarmLayer } from './swarm.js';
+import { OnsetLayer, buildOnsetPanel } from './onset-panel.js';
+
+// Reader settings that should survive a remount (a model switch remounts the page):
+// whether the background is shown, a swarm's density, dot size, outline and palette.
+const remembered = new Map();
 
 /* ---- small helpers -------------------------------------------------------- */
 
@@ -331,6 +337,26 @@ export async function mountExplorer(recipe, root, opts = {}) {
   const layers = {};
   specs.forEach((spec, i) => { layers[spec.id ?? spec.kind] = loaded[i]; });
 
+  // The background can be switched off from the legend. The ocean disc it replaced
+  // (view.background() drops it) is drawn instead, so the globe keeps a body.
+  const bg = recipe.background
+    ? { on: remembered.get('background') ?? true,
+      image: globe.frames?.length ? globe.textureBase + globe.frames[0].file : null }
+    : null;
+  if (bg) {
+    globe.set({ opacity: bg.on ? 1 : 0 });
+    const fill = resolve('@water');
+    globe.addOverlay((ctx, g) => {
+      if (bg.on) return;
+      ctx.save();
+      ctx.beginPath();
+      traceWorldOutline(ctx, g);
+      ctx.fillStyle = fill;
+      ctx.fill();
+      ctx.restore();
+    });
+  }
+
   // Draw order is the recipe's order, so "what sits on top of what" is a decision the
   // recipe states rather than one buried here. The ocean disc replaces the raster for
   // pages that do not ship paleogeography textures; without it the globe has no body
@@ -459,6 +485,15 @@ export async function mountExplorer(recipe, root, opts = {}) {
     }));
   }
 
+  if (bg && recipe.background.legend) {
+    legendBody.append(buildBackgroundLegend(recipe.background, bg, (on) => {
+      bg.on = on;
+      remembered.set('background', on);
+      globe.set({ opacity: on ? 1 : 0 });
+      scheduleRender();
+    }));
+  }
+
   if (series && boundarySpec.legend !== false) {
     legendBody.append(buildBoundaryLegend(series, theme, scheduleRender));
   }
@@ -469,6 +504,30 @@ export async function mountExplorer(recipe, root, opts = {}) {
     if (spec.legend === false) continue;
     const { node, update } = buildPointLegend(layer, spec, inkBooks.get(spec),
       scheduleRender);
+    legendBody.append(node);
+    counters.push(update);
+  }
+  // Reader-editable onsets (view.onsets()), in a panel docked right of the map. Built
+  // before the swarm legends count anything, so the first counts already reflect them.
+  for (const spec of specs.filter((s) => s.kind === 'onsets')) {
+    const panel = buildOnsetPanel(layers[spec.id ?? 'onsets'], {
+      root,
+      stage: dom.stage,
+      swarms: (spec.swarms ?? []).map((id) => layers[id]),
+      projector: () => globe.projector,
+      getTime,
+      seek: (t) => { stopPlaying(); setTime(t); },
+      changed: () => { updateCounts(); scheduleRender(); },
+      resized: () => { globe._resize(); scheduleRender(); },
+    });
+    root.append(panel.node);
+    counters.push(panel.update);
+  }
+
+  for (const spec of specs.filter((s) => s.kind === 'swarm')) {
+    if (spec.legend === false) continue;
+    const { node, update } = buildSwarmLegend(layers[spec.id ?? 'swarm'], spec,
+      scheduleRender, () => updateCounts());
     legendBody.append(node);
     counters.push(update);
   }
@@ -536,6 +595,20 @@ export async function mountExplorer(recipe, root, opts = {}) {
   const hovers = [];
   function hideTransientUi() {
     for (const h of hovers) h.clear();
+  }
+
+  // Swarms first: where a swarm dot and a points-layer symbol are both under the
+  // pointer, the symbol (drawn on top) is the one that keeps the popup.
+  for (const spec of specs.filter((s) => s.kind === 'swarm')) {
+    if (!spec.hover) continue;
+    hovers.push(attachHover({
+      element: dom.stage,
+      popup: dom.popup,
+      layer: layers[spec.id ?? 'swarm'],
+      render,
+      format: swarmFormatter(spec.hover),
+      spiderfy: false,
+    }));
   }
 
   for (const spec of pointSpecs) {
@@ -822,6 +895,18 @@ async function loadLayer(spec, ctx) {
       };
     }
 
+    case 'onsets':
+      return OnsetLayer.load(spec, remembered, `geode-onsets:${location.pathname}:${spec.id}`);
+
+    case 'swarm':
+      return SwarmLayer.load(spec.url, {
+        size: spec.size ?? 1.6,
+        ramp: spec.ramp,
+        classes: (spec.classes ?? []).map((c) => ({
+          ...c, colour: c.colour ? resolve(c.colour) : undefined,
+        })),
+      });
+
     case 'points': {
       const inks = ctx.inks;
       const style = spec.styleJs
@@ -1106,6 +1191,196 @@ function buildPointLegend(layer, spec, inks, render) {
       }
     },
   };
+}
+
+/**
+ * A swarm's legend: a heading, a colour bar for its age ramp if any class uses it, the
+ * reader's controls (density when the payload can be thinned, dot size, an outline, and
+ * a choice of palette when the recipe offers more than one), and one show/hide row per
+ * class with a live count. A class with a `fallback` is drawn as that class while its
+ * own row is off, so the row reads as "highlight these", not "show these".
+ */
+function buildSwarmLegend(layer, spec, render, recount) {
+  const wrap = el('div', 'dtm-legend-group');
+  const head = el('div', 'dtm-legend-grouphead');
+  head.append(el('h3', null, escapeHtml(spec.legend?.title ?? spec.label ?? 'Points')));
+  wrap.append(head);
+
+  const key = (name) => `swarm:${spec.id}:${name}`;
+  const ramps = spec.ramp ? [spec.ramp, ...(spec.rampOptions ?? [])] : [];
+  const gradient = (r) => `linear-gradient(to right, ${r.stops.join(', ')})`;
+  const usesAge = layer.classes.some((c) => c.colourBy === 'age') && ramps.length;
+
+  let bar = null;
+  const ageSwatches = [];
+  if (usesAge) {
+    bar = el('div', 'dtm-swarm-ramp');
+    const r = spec.ramp;
+    bar.style.background = gradient(r);
+    const ticks = el('div', 'dtm-swarm-ticks');
+    ticks.innerHTML = `<span>${r.min}</span><span>${escapeHtml(r.label ?? 'age (Myr)')}`
+      + `</span><span>${r.max}</span>`;
+    wrap.append(bar, ticks);
+  }
+  const useRamp = (i) => {
+    const r = ramps[i] ?? ramps[0];
+    layer.setRamp(r);
+    if (bar) bar.style.background = gradient(r);
+    for (const sw of ageSwatches) sw.style.background = gradient(r);
+  };
+
+  // Controls, each remembered across a model switch.
+  if (spec.controls !== false) {
+    const box = el('div', 'dtm-swarm-controls');
+    const control = (label, input) => {
+      const name = el('label', null, escapeHtml(label));
+      box.append(name, input);
+      return input;
+    };
+    const select = (options, value) => {
+      const sel = el('select', 'dtm-swarm-select');
+      for (const [v, text] of options) {
+        const o = el('option', null, escapeHtml(text));
+        o.value = String(v);
+        sel.append(o);
+      }
+      sel.value = String(value);
+      return sel;
+    };
+
+    if (layer.thinnable) {
+      const levels = [[0, 'all'], [1, '1 in 2'], [2, '1 in 4'], [3, '1 in 8'],
+        [4, '1 in 16'], [5, '1 in 32'], [6, '1 in 64']];
+      const start = remembered.get(key('density')) ?? spec.density ?? 0;
+      layer.setDensity(start);
+      const sel = control('Density', select(levels, start));
+      sel.addEventListener('change', () => {
+        const v = Number(sel.value);
+        remembered.set(key('density'), v);
+        layer.setDensity(v);
+        recount();
+        render();
+      });
+    }
+
+    const scale = remembered.get(key('scale')) ?? 1;
+    layer.scale = scale;
+    const range = el('input', 'dtm-swarm-range');
+    Object.assign(range, { type: 'range', min: '0.5', max: '5', step: '0.25' });
+    range.value = String(scale);
+    control('Dot size', range);
+    range.addEventListener('input', () => {
+      layer.scale = Number(range.value);
+      remembered.set(key('scale'), layer.scale);
+      render();
+    });
+
+    const outlines = { none: null, dark: 'rgba(0,0,0,0.85)', light: 'rgba(255,255,255,0.9)' };
+    const outline = remembered.get(key('outline')) ?? 'none';
+    layer.outline = outlines[outline];
+    const osel = control('Outline', select([['none', 'none'], ['dark', 'dark'],
+      ['light', 'light']], outline));
+    osel.addEventListener('change', () => {
+      layer.outline = outlines[osel.value];
+      remembered.set(key('outline'), osel.value);
+      render();
+    });
+
+    if (usesAge && ramps.length > 1) {
+      const which = remembered.get(key('ramp')) ?? 0;
+      const rsel = control('Colours', select(ramps.map((r, i) => [i, r.name ?? `palette ${i + 1}`]),
+        which));
+      rsel.addEventListener('change', () => {
+        remembered.set(key('ramp'), Number(rsel.value));
+        useRamp(Number(rsel.value));
+        render();
+      });
+    }
+    wrap.append(box);
+  }
+
+  const list = el('ul', 'dtm-legend-list');
+  wrap.append(list);
+  const countEls = [];
+  layer.classes.forEach((cl, c) => {
+    if (cl.legend === false) { countEls.push(null); return; }
+    const li = el('li');
+    const swatch = el('span', 'dtm-swatch dtm-swarm-swatch');
+    if (cl.colourBy === 'age') {
+      swatch.style.background = gradient(spec.ramp);
+      ageSwatches.push(swatch);
+    } else if (cl.hollow) {
+      swatch.style.border = `1.5px solid ${cl.colour}`;
+    } else {
+      swatch.style.background = cl.colour;
+    }
+    li.append(swatch);
+    li.insertAdjacentHTML('beforeend', `<span>${escapeHtml(cl.label ?? cl.key)}`
+      + `<span class="dtm-legend-count"> · 0</span></span>`);
+    countEls.push(li.querySelector('.dtm-legend-count'));
+    if (!layer.classOn[c]) li.classList.add('is-off');
+    li.addEventListener('click', () => {
+      layer.classOn[c] = !layer.classOn[c];
+      li.classList.toggle('is-off', !layer.classOn[c]);
+      render();
+    });
+    list.append(li);
+  });
+  if (usesAge && ramps.length > 1) useRamp(remembered.get(key('ramp')) ?? 0);
+
+  return {
+    node: wrap,
+    update() {
+      const counts = layer.liveCounts();
+      countEls.forEach((node, c) => {
+        if (node) node.textContent = ` · ${counts[c].toLocaleString()}`;
+      });
+    },
+  };
+}
+
+/** Hover text for a swarm dot: what it is, who made it, when, and how old it is now. */
+function swarmFormatter(hover) {
+  const opts = typeof hover === 'object' ? hover : {};
+  const born = opts.birthLabel ?? 'Born';
+  return (p) => {
+    const rows = [`<dt>${escapeHtml(born)}</dt><dd>${p.birth} Ma</dd>`];
+    if (p.age != null) {
+      rows.push(`<dt>Age</dt><dd>${Math.max(0, Math.round(p.age))} Myr</dd>`);
+    }
+    return `<span class="dtm-pp-eyebrow">${escapeHtml(p.label)}</span>`
+      + (p.source ? `<h3>${escapeHtml(p.source)}</h3>` : '')
+      + `<dl>${rows.join('')}</dl>`
+      + (p.detail ? `<p class="dtm-pp-footer">${escapeHtml(p.detail)}</p>` : '');
+  };
+}
+
+/**
+ * The background raster's show/hide row, with a thumbnail of the image itself as the
+ * swatch and its source beneath.
+ */
+function buildBackgroundLegend(spec, state, toggle) {
+  const wrap = el('div', 'dtm-legend-group');
+  const list = el('ul', 'dtm-legend-list');
+  const li = el('li');
+  const swatch = el('span', 'dtm-swatch dtm-swarm-swatch');
+  if (state.image) {
+    swatch.style.background = `url("${state.image}") center / cover`;
+  }
+  li.append(swatch);
+  li.insertAdjacentHTML('beforeend', `<span>${escapeHtml(spec.legend.title)}</span>`);
+  li.classList.toggle('is-off', !state.on);
+  li.addEventListener('click', () => {
+    const on = !state.on;
+    li.classList.toggle('is-off', !on);
+    toggle(on);
+  });
+  list.append(li);
+  wrap.append(list);
+  if (spec.source) {
+    wrap.append(el('div', 'dtm-swarm-ticks', escapeHtml(spec.source)));
+  }
+  return wrap;
 }
 
 /**
